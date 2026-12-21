@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Monster Girl Quest! Complete Trilogy (RogueTranslations v1.1, Jan 2, 2014)
-Save-Anywhere, Bugfix, Full English Polish & Native XInput Controller Patcher (v5.1)
+Save-Anywhere, Bugfix, Full English Polish & Native XInput Controller Patcher (v6.1)
 
 Usage:
   python3 apply_patch.py "/path/to/もんむす・くえすと！終章"
@@ -35,8 +35,9 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def compute_town_map_offsets(src_nsc: str) -> list[int]:
-    """Compute exact 0-based byte offsets of the first command in all 84 *city*_main / *map*_2 menus."""
+def compute_town_map_offsets(src_nsc: str) -> list[tuple[int, int]]:
+    """Compute sorted [(offset, mode), ...] for all 5 story maps + 84 *city*_main / *map*_2 menus.
+    mode: 1 = Town (*city*_main), 3 = World Map (*map*_2 and Part-1 story maps)."""
     raw = open(src_nsc, "rb").read()
     require(len(raw) == EXPECTED_NSC_SIZE, f"Unexpected nscript.dat size: {len(raw)} != {EXPECTED_NSC_SIZE}")
     nsc_sha = hashlib.sha256(raw).hexdigest()
@@ -50,17 +51,21 @@ def compute_town_map_offsets(src_nsc: str) -> list[int]:
         line_offs.append(line_offs[-1] + len(rl))
 
     cur = ("", 0)
-    city_map_labels = {}
+    city_map_labels: dict[tuple[str, int], int] = {}
+    for ml in (7399, 10273, 14949, 19795, 25620):
+        lbl = raw_lines[ml - 1].decode("cp932", "replace").strip().split()[0].split(";")[0]
+        require(lbl.startswith("*"), f"Expected story map label at L{ml}, got {lbl!r}")
+        city_map_labels[(lbl, ml)] = 3
     for i in range(343191, len(raw_lines) + 1):
         s = raw_lines[i - 1].decode("cp932", "replace").strip()
         if s.startswith("*"):
             cur = (s.split()[0].split(";")[0], i)
         if "gosub *menu" in s.lower() or "gosub *saveload" in s.lower():
-            city_map_labels[cur] = True
-    require(len(city_map_labels) == 84, f"Expected 84 city/map labels, got {len(city_map_labels)}")
+            city_map_labels[cur] = 3 if cur[0].lower().startswith("*map") else 1
+    require(len(city_map_labels) == 89, f"Expected 89 story/city/map labels, got {len(city_map_labels)}")
 
-    offsets = []
-    for lbl, lno in sorted(city_map_labels.keys(), key=lambda x: x[1]):
+    entries = []
+    for (lbl, lno), mode in sorted(city_map_labels.items(), key=lambda x: x[0][1]):
         k = lno + 1
         found = None
         while k <= len(raw_lines):
@@ -71,9 +76,10 @@ def compute_town_map_offsets(src_nsc: str) -> list[int]:
                 break
             k += 1
         require(found is not None, f"No first command found for {lbl} at L{lno}")
-        offsets.append(found)
-    require(offsets == sorted(set(offsets)), "Town/map offsets not strictly sorted & unique")
-    return offsets
+        entries.append((found, mode))
+    offs = [e[0] for e in entries]
+    require(offs == sorted(set(offs)), "Town/map offsets not strictly sorted & unique")
+    return entries
 
 
 def assemble(base_va: int, build_fn) -> bytes:
@@ -128,12 +134,13 @@ def assemble(base_va: int, build_fn) -> bytes:
     return bytes(code)
 
 
-def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
+def patch_exe(src_exe: str, out_exe: str, town_map_entries: list[tuple[int, int]]) -> None:
     exe = bytearray(open(src_exe, "rb").read())
     require(len(exe) == EXPECTED_EXE_SIZE, f"Unexpected mon_que.exe size: {len(exe)} != {EXPECTED_EXE_SIZE}")
     exe_sha = hashlib.sha256(exe).hexdigest()
     require(exe_sha == EXPECTED_EXE_SHA256, f"Unexpected mon_que.exe SHA256: {exe_sha} != {EXPECTED_EXE_SHA256}")
 
+    # Verify PE & .patch section
     pe_off = struct.unpack_from("<I", exe, 0x3C)[0]
     require(exe[pe_off:pe_off+4] == b"PE\x00\x00", "Invalid PE signature")
     num_sec = struct.unpack_from("<H", exe, pe_off + 6)[0]
@@ -145,12 +152,13 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
         if exe[o:o+8].rstrip(b"\x00") == b".patch":
             patch_hdr = o
             break
-    require(patch_hdr is not None, ".patch section not found (ensure RogueTranslations word-wrap mon_que.exe is used)")
+    require(patch_hdr is not None, ".patch section not found (ensure word-wrap mon_que.exe is used)")
     vsize, vaddr, rsize, raddr = struct.unpack_from("<IIII", exe, patch_hdr + 8)
     require((vsize, vaddr, rsize, raddr) == (0x1000, 0x381000, 0x378, 0x10BE00),
             f"Unexpected .patch geometry: {(hex(vsize), hex(vaddr), hex(rsize), hex(raddr))}")
     require(len(exe) == raddr + rsize, "Unexpected trailing bytes after .patch")
 
+    # Extend .patch SizeOfRawData from 0x378 -> 0xA00 (exact multiple of FileAlignment 0x200, inside VirtualSize 0x1000)
     NEW_RSIZE = 0xA00
     exe.extend(b"\x00" * (NEW_RSIZE - rsize))
     struct.pack_into("<I", exe, patch_hdr + 16, NEW_RSIZE)
@@ -168,54 +176,86 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
                 f"{name} bytes mismatch at 0x{va:X}: {exe[raw_off:raw_off+len(expected)].hex()}")
         exe[raw_off:raw_off+len(replacement)] = replacement
 
-    # Data region in .patch
+    # --------------------------------------------------------------------------
+    # Data region in .patch:
+    #   0x7817B0: "mgq_pad.dll\0"
+    #   0x7817C0: "mgq_pad_init\0"
+    #   0x7817D0: "kernel32.dll\0"
+    #   0x7817E0: "MoveFileExA\0"
+    #   0x7817F0: dword cache for MoveFileExA function pointer
+    #   0x781800: sorted 84-entry uint32 table of town/map first-command offsets (336 bytes)
+    # --------------------------------------------------------------------------
     PAD_DLL_VA = PATCH_VA + 0x7B0
     PAD_INIT_VA = PATCH_VA + 0x7C0
     K32_STR_VA = PATCH_VA + 0x7D0
     MFE_STR_VA = PATCH_VA + 0x7E0
     MFE_PTR_VA = PATCH_VA + 0x7F0
     TOWN_TBL_VA = PATCH_VA + 0x800
+    SET_CTX_VA = PATCH_VA + 0x968
+    TOWN_MODE_VA = PATCH_VA + 0x980
+    town_map_offsets = [e[0] for e in town_map_entries]
+    town_map_modes = bytes(e[1] for e in town_map_entries)
     place(0x7B0, b"mgq_pad.dll\x00", 16, "pad_dll_str")
     place(0x7C0, b"mgq_pad_init\x00", 16, "pad_init_str")
     place(0x7D0, b"kernel32.dll\x00", 16, "k32_str")
     place(0x7E0, b"MoveFileExA\x00", 16, "mfe_str")
     place(0x7F0, b"\x00\x00\x00\x00", 4, "mfe_ptr")
-    place(0x800, b"".join(struct.pack("<I", off) for off in town_map_offsets), 0x200, "town_map_table")
+    tbl_bytes = b"".join(struct.pack("<I", off) for off in town_map_offsets)
+    place(0x800, tbl_bytes, 0x168, "town_map_table")
+    place(0x980, town_map_modes, 0x80, "town_map_modes")
+
+    # Tiny helper at 0x781968: void __fastcall set_save_ctx(ecx = mode)
+    # Writes %193 = ecx (0=dialogue, 1=town, 2=choice, 3=world map) into NScripter's %int table [0x55F848]
+    def build_set_ctx(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
+        emit(b"\x50")                                               # push eax
+        emit(b"\xA1" + struct.pack("<I", 0x55F848))                 # mov eax, [0x55f848]
+        emit(b"\x85\xC0")                                           # test eax, eax
+        jcc8(0x74, "ret_done")                                      # jz ret_done
+        emit(b"\x89\x88" + struct.pack("<I", 193 * 4))              # mov [eax + 0x304], ecx
+        label("ret_done")
+        emit(b"\x58")                                               # pop eax
+        emit(b"\xC3")                                               # ret
+    set_ctx = assemble(SET_CTX_VA, build_set_ctx)
+    place(0x968, set_ctx, 0x18, "set_ctx_helper")
     TOWN_COUNT = len(town_map_offsets)
     TOWN_MIN = town_map_offsets[0]
     TOWN_MAX = town_map_offsets[-1]
 
+    # --------------------------------------------------------------------------
     # Hook 1 (0x45FFE1 -> 0x781380): savepoint on '>' English dialogue lines
+    # --------------------------------------------------------------------------
     TRAMP1_VA = PATCH_VA + 0x380
     def build_tramp1(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
-        emit(b"\x83\x3D" + struct.pack("<I", 0x677184) + b"\x00")
-        jcc32(0x84, 0x460062)
-        emit(b"\x60")
-        emit(b"\x33\xF6")
-        emit(b"\x39\x35" + struct.pack("<I", 0x633DF0))
+        emit(b"\x83\x3D" + struct.pack("<I", 0x677184) + b"\x00")  # cmp dword [0x677184], 0
+        jcc32(0x84, 0x460062)                                       # je 0x460062
+        emit(b"\x60")                                               # pushad
+        emit(b"\x33\xF6")                                           # xor esi, esi
+        emit(b"\x39\x35" + struct.pack("<I", 0x633DF0))             # cmp [0x633df0], esi
         jcc8(0x74, "check_cursor")
-        emit(b"\x68" + struct.pack("<I", 0x678BF8))
-        emit(b"\x89\x35" + struct.pack("<I", 0x633DF0))
-        emit(b"\x89\x35" + struct.pack("<I", 0x62C17C))
-        emit(b"\x89\x35" + struct.pack("<I", 0x62C39C))
-        call32(0x403210)
-        emit(b"\xFF\x35" + struct.pack("<I", 0x50CE6C))
-        call32(0x443F30)
+        emit(b"\x68" + struct.pack("<I", 0x678BF8))                 # push 0x678bf8
+        emit(b"\x89\x35" + struct.pack("<I", 0x633DF0))             # mov [0x633df0], esi
+        emit(b"\x89\x35" + struct.pack("<I", 0x62C17C))             # mov [0x62c17c], esi
+        emit(b"\x89\x35" + struct.pack("<I", 0x62C39C))             # mov [0x62c39c], esi
+        call32(0x403210)                                            # ret 4
+        emit(b"\xFF\x35" + struct.pack("<I", 0x50CE6C))             # push dword [0x50ce6c]
+        call32(0x443F30)                                            # ret 4
         label("check_cursor")
-        emit(b"\x80\x3D" + struct.pack("<I", 0x6772A7) + b"\x00")
+        emit(b"\x80\x3D" + struct.pack("<I", 0x6772A7) + b"\x00")   # cmp byte [0x6772a7], 0
         jcc8(0x75, "done")
-        emit(b"\x39\x35" + struct.pack("<I", 0x62C17C))
+        emit(b"\x39\x35" + struct.pack("<I", 0x62C17C))             # cmp [0x62c17c], esi
         jcc8(0x75, "done")
-        emit(b"\x39\x35" + struct.pack("<I", 0x62C39C))
+        emit(b"\x39\x35" + struct.pack("<I", 0x62C39C))             # cmp [0x62c39c], esi
         jcc8(0x75, "done")
-        emit(b"\x39\x35" + struct.pack("<I", 0x677188))
+        emit(b"\x39\x35" + struct.pack("<I", 0x677188))             # cmp [0x677188], esi (autosaveoff)
         jcc8(0x75, "do_savepoint")
-        emit(b"\x39\x35" + struct.pack("<I", 0x5D517C))
+        emit(b"\x39\x35" + struct.pack("<I", 0x5D517C))             # cmp [0x5d517c], esi (saveon_flag)
         jcc8(0x74, "done")
         label("do_savepoint")
-        call32(0x442E80)
+        emit(b"\x33\xC9")                                           # xor ecx, ecx (0=dialogue)
+        call32(SET_CTX_VA)
+        call32(0x442E80)                                            # savepoint()
         label("done")
-        emit(b"\x61")
+        emit(b"\x61")                                               # popad
         jmp32(0x45FFEA)
 
     tramp1 = assemble(TRAMP1_VA, build_tramp1)
@@ -223,41 +263,44 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
     patch_code(0x45FFE1, bytes.fromhex("833d84716700007478"),
                b"\xE9" + struct.pack("<i", TRAMP1_VA - (0x45FFE1 + 5)) + b"\x90\x90\x90\x90", "hook1")
 
+    # --------------------------------------------------------------------------
     # Hook 2 (0x42E70B -> 0x781400): Clamp negative mid() length + CP932 lead-byte trim
+    # --------------------------------------------------------------------------
     TRAMP2_VA = PATCH_VA + 0x400
     def build_tramp2(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
-        emit(b"\x85\xC0")
-        jcc8(0x79, "nonneg")
-        emit(b"\x33\xC0")
+        # Clamp negative eax to 0 so [edi+eax] never writes before buffer
+        emit(b"\x85\xC0")               # test eax, eax
+        jcc8(0x79, "nonneg")            # jns nonneg
+        emit(b"\x33\xC0")               # xor eax, eax
         label("nonneg")
-        emit(b"\xC6\x04\x07\x00")
-        emit(b"\x50\x51\x52")
-        emit(b"\x33\xC9")
+        emit(b"\xC6\x04\x07\x00")       # mov byte [edi+eax], 0
+        emit(b"\x50\x51\x52")           # push eax; push ecx; push edx
+        emit(b"\x33\xC9")               # xor ecx, ecx
         label("loop")
-        emit(b"\x8A\x14\x0F")
-        emit(b"\x84\xD2")
+        emit(b"\x8A\x14\x0F")           # mov dl, byte [edi+ecx]
+        emit(b"\x84\xD2")               # test dl, dl
         jcc8(0x74, "end")
-        emit(b"\x80\xFA\x81")
+        emit(b"\x80\xFA\x81")           # cmp dl, 0x81
         jcc8(0x72, "single")
-        emit(b"\x80\xFA\x9F")
+        emit(b"\x80\xFA\x9F")           # cmp dl, 0x9F
         jcc8(0x76, "lead")
-        emit(b"\x80\xFA\xE0")
+        emit(b"\x80\xFA\xE0")           # cmp dl, 0xE0
         jcc8(0x72, "single")
-        emit(b"\x80\xFA\xFC")
+        emit(b"\x80\xFA\xFC")           # cmp dl, 0xFC
         jcc8(0x77, "single")
         label("lead")
-        emit(b"\x80\x7C\x0F\x01\x00")
+        emit(b"\x80\x7C\x0F\x01\x00")   # cmp byte [edi+ecx+1], 0
         jcc8(0x75, "pair")
-        emit(b"\xC6\x04\x0F\x00")
+        emit(b"\xC6\x04\x0F\x00")       # mov byte [edi+ecx], 0
         jmp8("end")
         label("pair")
-        emit(b"\x83\xC1\x02")
+        emit(b"\x83\xC1\x02")           # add ecx, 2
         jmp8("loop")
         label("single")
-        emit(b"\x41")
+        emit(b"\x41")                   # inc ecx
         jmp8("loop")
         label("end")
-        emit(b"\x5A\x59\x58")
+        emit(b"\x5A\x59\x58")           # pop edx; pop ecx; pop eax
         jmp32(0x42E713)
 
     tramp2 = assemble(TRAMP2_VA, build_tramp2)
@@ -265,37 +308,44 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
     patch_code(0x42E70B, bytes.fromhex("c684047c63000000"),
                b"\xE9" + struct.pack("<i", TRAMP2_VA - (0x42E70B + 5)) + b"\x90\x90\x90", "hook2")
 
-    # Hook 3 (0x4608B0 -> 0x781480): Zero-shift 84 town & world-map savepoint table
+    # --------------------------------------------------------------------------
+    # Hook 3 (0x4608B0 -> 0x781480): H1 zero-shift town & world-map savepoint table
+    # Original at 0x4608B0 (6 bytes): 8b 0d a0 e3 55 00  mov ecx, [0x55e3a0]
+    # --------------------------------------------------------------------------
     TRAMP3_VA = PATCH_VA + 0x480
     def build_tramp3(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
-        emit(b"\x8B\x0D" + struct.pack("<I", 0x55E3A0))
-        emit(b"\x81\xF9" + struct.pack("<I", TOWN_MIN))
-        jcc8(0x72, "done")
-        emit(b"\x81\xF9" + struct.pack("<I", TOWN_MAX))
-        jcc8(0x77, "done")
-        emit(b"\x50\x52\x53\x56")
-        emit(b"\x33\xC0")
-        emit(b"\xBA" + struct.pack("<I", TOWN_COUNT - 1))
-        emit(b"\xBE" + struct.pack("<I", TOWN_TBL_VA))
+        emit(b"\x8B\x0D" + struct.pack("<I", 0x55E3A0))             # mov ecx, [0x55e3a0]
+        # Fast-path range check (skips 99.9% of commands in 2 cycles)
+        emit(b"\x81\xF9" + struct.pack("<I", TOWN_MIN))             # cmp ecx, TOWN_MIN
+        jcc8(0x72, "done")                                          # jb done
+        emit(b"\x81\xF9" + struct.pack("<I", TOWN_MAX))             # cmp ecx, TOWN_MAX
+        jcc8(0x77, "done")                                          # ja done
+        # Binary search sorted uint32 table at TOWN_TBL_VA (0..TOWN_COUNT-1)
+        emit(b"\x50\x52\x53\x56")                                   # push eax; push edx; push ebx; push esi
+        emit(b"\x33\xC0")                                           # xor eax, eax (lo = 0)
+        emit(b"\xBA" + struct.pack("<I", TOWN_COUNT - 1))           # mov edx, hi
+        emit(b"\xBE" + struct.pack("<I", TOWN_TBL_VA))              # mov esi, TOWN_TBL_VA
         label("bsearch")
-        emit(b"\x3B\xC2")
-        jcc8(0x7F, "not_found")
-        emit(b"\x8D\x1C\x10")
-        emit(b"\xD1\xEB")
-        emit(b"\x3B\x0C\x9E")
-        jcc8(0x74, "found")
-        jcc8(0x72, "go_left")
-        emit(b"\x8D\x43\x01")
+        emit(b"\x3B\xC2")                                           # cmp eax, edx
+        jcc8(0x7F, "not_found")                                     # jg not_found
+        emit(b"\x8D\x1C\x10")                                       # lea ebx, [eax+edx]
+        emit(b"\xD1\xEB")                                           # shr ebx, 1 (mid)
+        emit(b"\x3B\x0C\x9E")                                       # cmp ecx, [esi+ebx*4]
+        jcc8(0x74, "found")                                         # je found
+        jcc8(0x72, "go_left")                                       # jb go_left
+        emit(b"\x8D\x43\x01")                                       # lea eax, [ebx+1]
         jmp8("bsearch")
         label("go_left")
-        emit(b"\x8D\x53\xFF")
+        emit(b"\x8D\x53\xFF")                                       # lea edx, [ebx-1]
         jmp8("bsearch")
         label("found")
-        emit(b"\x60")
-        call32(0x442E80)
-        emit(b"\x61")
+        emit(b"\x60")                                               # pushad
+        emit(b"\x0F\xB6\x8B" + struct.pack("<I", TOWN_MODE_VA))     # movzx ecx, byte [TOWN_MODE_VA + ebx]
+        call32(SET_CTX_VA)                                          # %193 = 1 (town) or 3 (world map)
+        call32(0x442E80)                                            # savepoint()
+        emit(b"\x61")                                               # popad
         label("not_found")
-        emit(b"\x5E\x5B\x5A\x58")
+        emit(b"\x5E\x5B\x5A\x58")                                   # pop esi; pop ebx; pop edx; pop eax
         label("done")
         jmp32(0x4608B6)
 
@@ -304,17 +354,23 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
     patch_code(0x4608B0, bytes.fromhex("8b0da0e35500"),
                b"\xE9" + struct.pack("<i", TRAMP3_VA - (0x4608B0 + 5)) + b"\x90", "hook3")
 
-    # Hook 4 (0x4355D7 -> 0x781500): `csel` choice-menu savepoint hook (all 117 choices)
+    # --------------------------------------------------------------------------
+    # Hook 4 (0x4355D7 -> 0x781500): H2 `csel` choice-menu savepoint hook
+    # Original at 0x4355D7 (6 bytes): 0f 85 e7 00 00 00  jne 0x4356c4
+    # Runs once on `csel` command match (NOT inside the choice loop at 0x4355DF).
+    # --------------------------------------------------------------------------
     TRAMP4_VA = PATCH_VA + 0x500
     def build_tramp4(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
-        jcc32(0x85, 0x4356C4)
-        emit(b"\x60")
-        emit(b"\x8B\x35" + struct.pack("<I", 0x55E3A0))
-        emit(b"\xA1" + struct.pack("<I", 0x62F54C))
-        emit(b"\xA3" + struct.pack("<I", 0x55E3A0))
-        call32(0x442E80)
-        emit(b"\x89\x35" + struct.pack("<I", 0x55E3A0))
-        emit(b"\x61")
+        jcc32(0x85, 0x4356C4)                                       # jne 0x4356c4
+        emit(b"\x60")                                               # pushad
+        emit(b"\x8B\x35" + struct.pack("<I", 0x55E3A0))             # mov esi, [0x55e3a0]
+        emit(b"\xA1" + struct.pack("<I", 0x62F54C))                 # mov eax, [0x62f54c] (start of csel)
+        emit(b"\xA3" + struct.pack("<I", 0x55E3A0))                 # mov [0x55e3a0], eax
+        emit(b"\xB9\x02\x00\x00\x00")                               # mov ecx, 2 (choice)
+        call32(SET_CTX_VA)
+        call32(0x442E80)                                            # savepoint()
+        emit(b"\x89\x35" + struct.pack("<I", 0x55E3A0))             # mov [0x55e3a0], esi
+        emit(b"\x61")                                               # popad
         jmp32(0x4355DD)
 
     tramp4 = assemble(TRAMP4_VA, build_tramp4)
@@ -322,105 +378,127 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
     patch_code(0x4355D7, bytes.fromhex("0f85e7000000"),
                b"\xE9" + struct.pack("<i", TRAMP4_VA - (0x4355D7 + 5)) + b"\x90", "hook4")
 
-    # Hook 5: Atomic temp-file + MoveFileExA writer for saveN.dat & gloval.sav
+    # --------------------------------------------------------------------------
+    # Hook 5 (H3): Atomic temp-file + MoveFileExA writer for saveN.dat & gloval.sav
+    #   Helper at 0x781640: int __cdecl atomic_write_file(const char *path, const void *buf, size_t len)
+    #     Returns 0 on full write + fclose==0 + MoveFileExA success; 1 on any error (cleans up .tmp).
+    #   Trampoline 5a (0x442C96 -> 0x781580): saveN.dat
+    #   Trampoline 5b (0x42543C -> 0x781600): gloval.sav
+    # --------------------------------------------------------------------------
     HELPER_VA = PATCH_VA + 0x640
     def build_atomic_helper(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
+        # Prologue: push ebp; mov ebp, esp; sub esp, 0x110; push ebx; push esi; push edi
+        # Args: [ebp+8]=path, [ebp+12]=buf, [ebp+16]=len; local tmp[272] at [ebp-0x110]
         emit(b"\x55\x89\xE5\x81\xEC\x10\x01\x00\x00\x53\x56\x57")
-        emit(b"\x8B\x75\x08")
-        emit(b"\x8D\xBD\xF0\xFE\xFF\xFF")
-        emit(b"\x33\xC9")
+        # Copy path into tmp ([ebp-0x110]), enforce len <= 250
+        emit(b"\x8B\x75\x08")                                       # mov esi, [ebp+8] (path)
+        emit(b"\x8D\xBD\xF0\xFE\xFF\xFF")                           # lea edi, [ebp-0x110] (tmp)
+        emit(b"\x33\xC9")                                           # xor ecx, ecx
         label("copy_loop")
-        emit(b"\x8A\x04\x0E")
-        emit(b"\x84\xC0")
+        emit(b"\x8A\x04\x0E")                                       # mov al, [esi+ecx]
+        emit(b"\x84\xC0")                                           # test al, al
         jcc8(0x74, "copy_done")
-        emit(b"\x81\xF9\xFA\x00\x00\x00")
-        jcc32(0x83, "fail_ret")
-        emit(b"\x88\x04\x0F")
-        emit(b"\x41")
+        emit(b"\x81\xF9\xFA\x00\x00\x00")                           # cmp ecx, 250
+        jcc32(0x83, "fail_ret")                                     # jae fail_ret
+        emit(b"\x88\x04\x0F")                                       # mov [edi+ecx], al
+        emit(b"\x41")                                               # inc ecx
         jmp8("copy_loop")
         label("copy_done")
-        emit(b"\xC7\x04\x0F" + b".tmp")
-        emit(b"\xC6\x44\x0F\x04\x00")
-        emit(b"\x68" + struct.pack("<I", 0x482B60))
-        emit(b"\x57")
-        call32(0x408B57)
-        emit(b"\x83\xC4\x08")
-        emit(b"\x85\xC0")
-        jcc32(0x84, "fail_ret")
-        emit(b"\x8B\xD8")
-        emit(b"\x53")
-        emit(b"\xFF\x75\x10")
-        emit(b"\x6A\x01")
-        emit(b"\xFF\x75\x0C")
-        call32(0x40A0E1)
-        emit(b"\x83\xC4\x10")
-        emit(b"\x8B\xF0")
-        emit(b"\x53")
-        call32(0x408F94)
-        emit(b"\x83\xC4\x04")
-        emit(b"\x85\xC0")
-        jcc8(0x75, "fail_del")
-        emit(b"\x3B\x75\x10")
-        jcc8(0x75, "fail_del")
-        emit(b"\xA1" + struct.pack("<I", MFE_PTR_VA))
-        emit(b"\x85\xC0")
+        # Append ".tmp\0"
+        emit(b"\xC7\x04\x0F" + b".tmp")                             # mov dword [edi+ecx], ".tmp"
+        emit(b"\xC6\x44\x0F\x04\x00")                               # mov byte [edi+ecx+4], 0
+        # FILE *fp = fopen(tmp, "wb") (0x482b60 == "wb")
+        emit(b"\x68" + struct.pack("<I", 0x482B60))                 # push "wb"
+        emit(b"\x57")                                               # push edi (tmp)
+        call32(0x408B57)                                            # fopen
+        emit(b"\x83\xC4\x08")                                       # add esp, 8
+        emit(b"\x85\xC0")                                           # test eax, eax
+        jcc32(0x84, "fail_ret")                                     # je fail_ret
+        emit(b"\x8B\xD8")                                           # mov ebx, eax (fp)
+        # size_t n = fwrite(buf, 1, len, fp)
+        emit(b"\x53")                                               # push fp
+        emit(b"\xFF\x75\x10")                                       # push len
+        emit(b"\x6A\x01")                                           # push 1
+        emit(b"\xFF\x75\x0C")                                       # push buf
+        call32(0x40A0E1)                                            # fwrite
+        emit(b"\x83\xC4\x10")                                       # add esp, 16
+        emit(b"\x8B\xF0")                                           # mov esi, eax (written count)
+        # int rc = fclose(fp)
+        emit(b"\x53")                                               # push fp
+        call32(0x408F94)                                            # fclose
+        emit(b"\x83\xC4\x04")                                       # add esp, 4
+        # Check written == len && fclose == 0
+        emit(b"\x85\xC0")                                           # test eax, eax
+        jcc8(0x75, "fail_del")                                      # jne fail_del
+        emit(b"\x3B\x75\x10")                                       # cmp esi, [ebp+16]
+        jcc8(0x75, "fail_del")                                      # jne fail_del
+        # Resolve MoveFileExA if not cached
+        emit(b"\xA1" + struct.pack("<I", MFE_PTR_VA))               # mov eax, [MFE_PTR_VA]
+        emit(b"\x85\xC0")                                           # test eax, eax
         jcc8(0x75, "have_mfe")
-        emit(b"\x68" + struct.pack("<I", K32_STR_VA))
-        emit(b"\xFF\x15" + struct.pack("<I", 0x4780DC))
-        emit(b"\x85\xC0")
+        emit(b"\x68" + struct.pack("<I", K32_STR_VA))               # push "kernel32.dll"
+        emit(b"\xFF\x15" + struct.pack("<I", 0x4780DC))             # call [GetModuleHandleA]
+        emit(b"\x85\xC0")                                           # test eax, eax
         jcc8(0x74, "fail_del")
-        emit(b"\x68" + struct.pack("<I", MFE_STR_VA))
-        emit(b"\x50")
-        emit(b"\xFF\x15" + struct.pack("<I", 0x478224))
-        emit(b"\x85\xC0")
+        emit(b"\x68" + struct.pack("<I", MFE_STR_VA))               # push "MoveFileExA"
+        emit(b"\x50")                                               # push hKernel32
+        emit(b"\xFF\x15" + struct.pack("<I", 0x478224))             # call [GetProcAddress]
+        emit(b"\x85\xC0")                                           # test eax, eax
         jcc8(0x74, "fail_del")
-        emit(b"\xA3" + struct.pack("<I", MFE_PTR_VA))
+        emit(b"\xA3" + struct.pack("<I", MFE_PTR_VA))               # mov [MFE_PTR_VA], eax
         label("have_mfe")
-        emit(b"\x6A\x01")
-        emit(b"\xFF\x75\x08")
-        emit(b"\x57")
-        emit(b"\xFF\xD0")
-        emit(b"\x85\xC0")
+        # MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING=1) (stdcall!)
+        emit(b"\x6A\x01")                                           # push 1
+        emit(b"\xFF\x75\x08")                                       # push path
+        emit(b"\x57")                                               # push edi (tmp)
+        emit(b"\xFF\xD0")                                           # call eax
+        emit(b"\x85\xC0")                                           # test eax, eax
         jcc8(0x74, "fail_del")
-        emit(b"\x33\xC0")
+        # Success -> return 0
+        emit(b"\x33\xC0")                                           # xor eax, eax
         jmp8("epilogue")
         label("fail_del")
-        emit(b"\x57")
-        emit(b"\xFF\x15" + struct.pack("<I", 0x478240))
+        emit(b"\x57")                                               # push edi (tmp)
+        emit(b"\xFF\x15" + struct.pack("<I", 0x478240))             # call [DeleteFileA] (stdcall)
         label("fail_ret")
-        emit(b"\xB8\x01\x00\x00\x00")
+        emit(b"\xB8\x01\x00\x00\x00")                               # mov eax, 1
         label("epilogue")
-        emit(b"\x5F\x5E\x5B\x89\xEC\x5D\xC3")
+        emit(b"\x5F\x5E\x5B\x89\xEC\x5D\xC3")                       # pop edi; pop esi; pop ebx; mov esp, ebp; pop ebp; ret
 
     helper = assemble(HELPER_VA, build_atomic_helper)
     place(0x640, helper, 0xE0, "atomic_write_helper")
 
+    # Trampoline 5a: saveN.dat (0x442C96..0x442C9C -> 0x781580)
+    # Original at 0x442C96 (6 bytes): 8b 15 1c c6 50 00  mov edx, [0x50c61c]
     TRAMP5A_VA = PATCH_VA + 0x580
     def build_tramp5a(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
-        emit(b"\x8B\x35" + struct.pack("<I", 0x726070))
-        emit(b"\x2B\x35" + struct.pack("<I", 0x726074))
-        emit(b"\xA1" + struct.pack("<I", 0x6770FC))
-        emit(b"\x8B\x15" + struct.pack("<I", 0x50C61C))
-        emit(b"\x56\x50\x52")
+        emit(b"\x8B\x35" + struct.pack("<I", 0x726070))             # mov esi, [0x726070]
+        emit(b"\x2B\x35" + struct.pack("<I", 0x726074))             # sub esi, [0x726074] (len)
+        emit(b"\xA1" + struct.pack("<I", 0x6770FC))                 # mov eax, [0x6770fc] (buf)
+        emit(b"\x8B\x15" + struct.pack("<I", 0x50C61C))             # mov edx, [0x50c61c] (path)
+        emit(b"\x56\x50\x52")                                       # push len; push buf; push path
         call32(HELPER_VA)
-        emit(b"\x83\xC4\x0C")
-        emit(b"\xA3" + struct.pack("<I", 0x632314))
-        emit(b"\x85\xC0")
-        jcc32(0x85, 0x442CBA)
-        jmp32(0x442CF1)
+        emit(b"\x83\xC4\x0C")                                       # add esp, 12
+        emit(b"\xA3" + struct.pack("<I", 0x632314))                 # mov [0x632314], eax (getret)
+        emit(b"\x85\xC0")                                           # test eax, eax
+        jcc32(0x85, 0x442CBA)                                       # jne 0x442cba (early error return)
+        jmp32(0x442CF1)                                             # success -> resume post-write
 
     tramp5a = assemble(TRAMP5A_VA, build_tramp5a)
     place(0x580, tramp5a, 0x80, "tramp5a")
     patch_code(0x442C96, bytes.fromhex("8b151cc65000"),
                b"\xE9" + struct.pack("<i", TRAMP5A_VA - (0x442C96 + 5)) + b"\x90", "hook5a")
 
+    # Trampoline 5b: gloval.sav (0x42543C..0x425442 -> 0x781600)
+    # Original at 0x42543C (6 bytes): 68 74 c9 47 00 50  push 0x47c974; push eax
     TRAMP5B_VA = PATCH_VA + 0x600
     def build_tramp5b(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
-        emit(b"\x2B\x74\x24\x14")
-        emit(b"\x8B\x15" + struct.pack("<I", 0x677100))
-        emit(b"\x56\x52\x50")
+        # eax = path, esi - [esp+0x14] = len, [0x677100] = buf
+        emit(b"\x2B\x74\x24\x14")                                   # sub esi, [esp+0x14] (len)
+        emit(b"\x8B\x15" + struct.pack("<I", 0x677100))             # mov edx, [0x677100] (buf)
+        emit(b"\x56\x52\x50")                                       # push len; push buf; push path
         call32(HELPER_VA)
-        emit(b"\x83\xC4\x0C")
+        emit(b"\x83\xC4\x0C")                                       # add esp, 12
         jmp32(0x42546D)
 
     tramp5b = assemble(TRAMP5B_VA, build_tramp5b)
@@ -428,24 +506,29 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
     patch_code(0x42543C, bytes.fromhex("6874c9470050"),
                b"\xE9" + struct.pack("<i", TRAMP5B_VA - (0x42543C + 5)) + b"\x90", "hook5b")
 
+    # --------------------------------------------------------------------------
     # Hook 6 (0x461E82 -> 0x781720): Optional native XInput controller DLL loader
+    # Original at 0x461E82 (6 bytes): ff 15 84 83 47 00  call dword ptr [ShowWindow]
+    # Loads mgq_pad.dll after ShowWindow(hMainWnd, nCmdShow) and calls mgq_pad_init([esi+0x10]).
+    # If mgq_pad.dll is absent, game runs normally with zero error.
+    # --------------------------------------------------------------------------
     TRAMP6_VA = PATCH_VA + 0x720
     def build_tramp6(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
-        emit(b"\xFF\x15" + struct.pack("<I", 0x478384))
-        emit(b"\x60")
-        emit(b"\x68" + struct.pack("<I", PAD_DLL_VA))
-        emit(b"\xFF\x15" + struct.pack("<I", 0x4781F0))
-        emit(b"\x85\xC0")
+        emit(b"\xFF\x15" + struct.pack("<I", 0x478384))             # call [ShowWindow] (consumes 2 pushed args)
+        emit(b"\x60")                                               # pushad
+        emit(b"\x68" + struct.pack("<I", PAD_DLL_VA))               # push "mgq_pad.dll"
+        emit(b"\xFF\x15" + struct.pack("<I", 0x4781F0))             # call [LoadLibraryA]
+        emit(b"\x85\xC0")                                           # test eax, eax
         jcc8(0x74, "skip")
-        emit(b"\x68" + struct.pack("<I", PAD_INIT_VA))
-        emit(b"\x50")
-        emit(b"\xFF\x15" + struct.pack("<I", 0x478224))
-        emit(b"\x85\xC0")
+        emit(b"\x68" + struct.pack("<I", PAD_INIT_VA))              # push "mgq_pad_init"
+        emit(b"\x50")                                               # push hMod
+        emit(b"\xFF\x15" + struct.pack("<I", 0x478224))             # call [GetProcAddress]
+        emit(b"\x85\xC0")                                           # test eax, eax
         jcc8(0x74, "skip")
-        emit(b"\xFF\x76\x10")
-        emit(b"\xFF\xD0")
+        emit(b"\xFF\x76\x10")                                       # push dword ptr [esi+0x10] (hMainWnd)
+        emit(b"\xFF\xD0")                                           # call eax (mgq_pad_init, stdcall!)
         label("skip")
-        emit(b"\x61")
+        emit(b"\x61")                                               # popad
         jmp32(0x461E88)
 
     tramp6 = assemble(TRAMP6_VA, build_tramp6)
@@ -453,15 +536,20 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
     patch_code(0x461E82, bytes.fromhex("ff1584834700"),
                b"\xE9" + struct.pack("<i", TRAMP6_VA - (0x461E82 + 5)) + b"\x90", "hook6")
 
+    # --------------------------------------------------------------------------
     # Hook 7 (0x43EC1D + 0x433B57 -> 0x781760): Propagate Input dialog Cancel via getret
+    # - 0x43EC1D: EndDialog(hwnd, 0) -> EndDialog(hwnd, 1) on OK path (Cancel stays 0)
+    # - 0x433B57: After DialogBoxParamA(), set [0x632314] = (eax != 1) so `getret` returns
+    #   0 on OK and 1 on Cancel/Escape/Close!
+    # --------------------------------------------------------------------------
     patch_code(0x43EC1D, b"\x6A\x00", b"\x6A\x01", "input_ok_ret1")
     TRAMP7_VA = PATCH_VA + 0x760
     def build_tramp7(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
-        emit(b"\xFF\x15" + struct.pack("<I", 0x4782D4))
-        emit(b"\x83\xF8\x01")
-        emit(b"\x0F\x95\xC0")
-        emit(b"\x0F\xB6\xC0")
-        emit(b"\xA3" + struct.pack("<I", 0x632314))
+        emit(b"\xFF\x15" + struct.pack("<I", 0x4782D4))             # call [DialogBoxParamA]
+        emit(b"\x83\xF8\x01")                                       # cmp eax, 1
+        emit(b"\x0F\x95\xC0")                                       # setne al (0 on OK, 1 on Cancel)
+        emit(b"\x0F\xB6\xC0")                                       # movzx eax, al
+        emit(b"\xA3" + struct.pack("<I", 0x632314))                 # mov [0x632314], eax (getret)
         jmp32(0x433B5D)
 
     tramp7 = assemble(TRAMP7_VA, build_tramp7)
@@ -469,9 +557,12 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
     patch_code(0x433B57, bytes.fromhex("ff15d4824700"),
                b"\xE9" + struct.pack("<i", TRAMP7_VA - (0x433B57 + 5)) + b"\x90", "hook7")
 
-    # Translate Input dialog strings (.rdata & .rsrc) + pure ASCII "MS Gothic" font name
+    # --------------------------------------------------------------------------
+    # Translate Japanese Input dialog strings in .rdata (CP932) & .rsrc (UTF-16LE)
+    # --------------------------------------------------------------------------
     jp_title = "文字列入力".encode("cp932") + b"\x00"
     en_title = b"Comment\x00\x00\x00\x00"
+    require(len(jp_title) == len(en_title), "Title length mismatch")
     rdata_start, rdata_end = 0x76A00, 0x76A00 + 0x1A000
     pos = rdata_start
     replaced_titles = 0
@@ -485,32 +576,39 @@ def patch_exe(src_exe: str, out_exe: str, town_map_offsets: list[int]) -> None:
         pos += len(jp_title)
     require(replaced_titles == 4, f"Expected 4 input dialog titles in .rdata, got {replaced_titles}")
 
-    for va, old_b, new_str in [
+    # M3: Translate all 3 native Input validation error message bodies in .rdata
+    validation_patches = [
         (0x482DDC, "文字列を入力してください。".encode("cp932") + b"\x00", b"Please enter a comment."),
         (0x482E04, "文字列が長すぎます。".encode("cp932") + b"\x00", b"Comment is too long."),
         (0x482E28, "全て全角文字で入力してください。".encode("cp932") + b"\x00", b"Fullwidth characters only."),
-    ]:
+    ]
+    for va, old_b, new_str in validation_patches:
         raw_off = va - 0x478000 + 0x76A00
         require(exe[raw_off:raw_off+len(old_b)] == old_b, f"Validation string mismatch at 0x{va:X}")
         require(len(new_str) + 1 <= len(old_b), f"Validation replacement too long at 0x{va:X}")
-        exe[raw_off:raw_off+len(old_b)] = new_str + b"\x00" * (len(old_b) - len(new_str))
+        padded = new_str + b"\x00" * (len(old_b) - len(new_str))
+        exe[raw_off:raw_off+len(old_b)] = padded
 
-    for off, old_b, new_b in [
+    # Win32 DLGTEMPLATE in .rsrc (exact same UTF-16LE length preserves struct alignment)
+    rsrc_patches = [
         (0x10A99E, "文字列入力".encode("utf-16le"), "Input".encode("utf-16le")),
         (0x10A9D6, "決定".encode("utf-16le"), "OK".encode("utf-16le")),
-    ]:
-        require(len(old_b) == len(new_b) and exe[off:off+len(old_b)] == old_b, f"RSRC mismatch at 0x{off:X}")
+    ]
+    for off, old_b, new_b in rsrc_patches:
+        require(len(old_b) == len(new_b), f"RSRC length mismatch at 0x{off:X}")
+        require(exe[off:off+len(old_b)] == old_b, f"RSRC bytes mismatch at 0x{off:X}")
         exe[off:off+len(new_b)] = new_b
 
+    # Replace CP932 "ＭＳ ゴシック" with pure ASCII "MS Gothic" (fixes broken kerning on Wine/Proton)
     jp_font = "ＭＳ ゴシック".encode("cp932") + b"\x00"
     en_font = b"MS Gothic\x00\x00\x00\x00\x00"
+    require(len(jp_font) == len(en_font) == 14, "Font length mismatch")
     for foff in (0x7E24C, 0x7E7D0, 0x81968, 0x92208):
         require(exe[foff:foff+len(jp_font)] == jp_font, f"Font bytes mismatch at 0x{foff:X}")
         exe[foff:foff+len(en_font)] = en_font
 
     open(out_exe, "wb").write(exe)
-    os.chmod(out_exe, os.stat(out_exe).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    print(f"[EXE] Patched {out_exe} (SHA-256: {sha256_file(out_exe)})")
+    print(f"[EXE] Patched {out_exe} ({len(exe)}B; t1={len(tramp1)}B, t2={len(tramp2)}B, t3={len(tramp3)}B, t4={len(tramp4)}B, t5a={len(tramp5a)}B, t5b={len(tramp5b)}B, atomic={len(helper)}B, towns={TOWN_COUNT})")
 
 
 def patch_nscript(src_nsc: str, out_nsc: str) -> None:
@@ -604,6 +702,36 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
     replace_exact(99404, 99404, ['>The semen falls back onto her tentacles, covering more of her.  @'])
     require(b"way!. @" in raw_lines[352090-1], "Unexpected L352090")
     replace_exact(352090, 352090, [raw_lines[352090-1].decode("cp932").rstrip("\n").replace("way!. @", "way!  @", 1)])
+
+    # 2c. Fix all 90 two-dot '..' ellipsis typos across '>' dialogue lines (exact 0-byte shift on every line!)
+    require(b">Ahh.. inside... mov..ing... @" in raw_lines[69023-1], "Unexpected L69023")
+    replace_exact(69023, 69023, [">Ahh... inside... mov-ing... @"])
+    require(b">Auu.. St..op... \\" in raw_lines[160392-1], "Unexpected L160392")
+    replace_exact(160392, 160392, [">Auu... St-op... \\"])
+    dot2_re = re.compile(r"(?<!\.)\.\.(?!\.)")
+    fixed_dots = 2
+    for idx in range(orig_line_count):
+        if idx + 1 in (69023, 160392):
+            continue
+        bline = raw_lines[idx]
+        if not bline.startswith(b">"):
+            continue
+        s = bline.decode("cp932").rstrip("\n")
+        matches = list(dot2_re.finditer(s))
+        if not matches:
+            continue
+        cnt = len(matches)
+        ns = dot2_re.sub("...", s)
+        # Reclaim exact `cnt` bytes by tightening ' \' or ' @' on the same line -> 0-byte shift!
+        reclaimed = 0
+        while reclaimed < cnt:
+            ns2, nsub = re.subn(r" ([\\@])", r"\1", ns, count=1)
+            require(nsub == 1, f"Cannot reclaim space on L{idx+1}: {s!r}")
+            ns = ns2
+            reclaimed += 1
+        replace_exact(idx + 1, idx + 1, [ns])
+        fixed_dots += 1
+    require(fixed_dots == 90, f"Expected 90 '..' dialogue lines fixed, got {fixed_dots}")
 
     # 3. Battle menus (all 7 entries including *cmd_onedarib page 2, exact byte count -> 0 shift)
     battle_entries = [
@@ -720,7 +848,7 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
     save_yesno_lines = [
         "\tmov %192,1:gosub *mgq_confirm",
         "\tif %sub1==0 return",
-        "",
+        "\tgosub *mgq_smart_comment",
         "\tmid $savetextget,$savetextget,0,88",
         "",
     ] + [";"] * (307780 - 307758) + [
@@ -897,8 +1025,64 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         "\tif %sub2=901 mov %sub1,1",
         "\tif %sub2=902 mov %sub1,2",
         "\treturn",
+        "",
+        "; Smart auto-comment generator for Battle / Town / World Map / Choice saves (preserves %sub1!)",
+        "*mgq_smart_comment",
+        '\tmov $sub2,""',
+        "\tif %player=0 && %mylv>0 itoa $sub2,%mylv",
+        '\tif %player=1 mov $sub2,"145"',
+        '\tif %player=2 mov $sub2,"125"',
+        '\tif %player=3 mov $sub2,"125"',
+        '\tif %player=4 mov $sub2,"128"',
+        '\tif %player=5 mov $sub2,"126"',
+        "\tif %battle=1 goto *mgq_sc_battle",
+        "\tif %193=3 goto *mgq_sc_map",
+        "\tif %193=1 goto *mgq_sc_loc",
+        "\tif %193=2 goto *mgq_sc_choice",
+        "\tlen %sub2,$savetextget:if %sub2>0 return",
+        "*mgq_sc_map",
+        '\tlen %sub3,$sub2:if %sub3>0 mov $savetextget,"World Map (Lv "+$sub2+")":return',
+        '\tmov $savetextget,"World Map":return',
+        "*mgq_sc_loc",
+        '\tmov $sub1,"World Map"',
+        '\tif %genzaiti=1 mov $sub1,"Iliasburg"',
+        '\tif %genzaiti=3 mov $sub1,"Happiness Village"',
+        '\tif %genzaiti=4 mov $sub1,"Enrika"',
+        '\tif %genzaiti=5 mov $sub1,"San Ilia"',
+        '\tif %genzaiti=6 mov $sub1,"Natalia Port"',
+        '\tif %genzaiti=7 mov $sub1,"Sabasa Castle"',
+        '\tif %genzaiti=8 mov $sub1,"Witch Hunt Village"',
+        '\tif %genzaiti=9 mov $sub1,"Grand Noah Castle"',
+        '\tif %genzaiti=10 mov $sub1,"Yamatai Village"',
+        '\tif %genzaiti=11 mov $sub1,"Plansect Village"',
+        '\tif %genzaiti=12 mov $sub1,"Grangold Castle"',
+        '\tif %genzaiti=13 mov $sub1,"Succubus Village"',
+        '\tif %genzaiti=14 mov $sub1,"Lady\'s Village"',
+        '\tif %genzaiti=15 mov $sub1,"Bandit Hideout"',
+        '\tif %genzaiti=16 mov $sub1,"Hellgondo"',
+        '\tif %genzaiti=17 mov $sub1,"Remina"',
+        '\tif %genzaiti=18 mov $sub1,"Sealed Sinner\'s Prison"',
+        '\tif %genzaiti=19 mov $sub1,"Gold Port"',
+        '\tlen %sub3,$sub2:if %sub3>0 mov $savetextget,$sub1+" (Lv "+$sub2+")":return',
+        "\tmov $savetextget,$sub1:return",
+        "*mgq_sc_battle",
+        "\tlen %sub3,$name:len %sub2,$sub2",
+        '\tif %sub3>0 && %sub2>0 mov $savetextget,"Battle: "+$name+" (Lv "+$sub2+")":return',
+        '\tif %sub3>0 mov $savetextget,"Battle: "+$name:return',
+        '\tif %sub2>0 mov $savetextget,"Battle (Lv "+$sub2+")":return',
+        '\tmov $savetextget,"Battle":return',
+        "*mgq_sc_choice",
+        "\tlen %sub3,$savetextget:len %sub2,$sub2",
+        '\tif %sub3=0 && %sub2>0 mov $savetextget,"Choice (Lv "+$sub2+")":return',
+        '\tif %sub3=0 mov $savetextget,"Choice":return',
+        '\tmid $sub1,$savetextget,0,8:if $sub1<>"Choice: " mov $savetextget,"Choice: "+$savetextget',
+        "\treturn",
     ]
     raw_lines.extend(s.encode("cp932") + b"\n" for s in confirm_sub)
+
+    # Verify ZERO remaining '..' two-dot ellipsis typos in '>' dialogue lines!
+    rem_dot2 = [i+1 for i, b in enumerate(raw_lines) if b.startswith(b">") and dot2_re.search(b.decode("cp932", "replace"))]
+    require(len(rem_dot2) == 0, f"Remaining '..' dialogue lines: {rem_dot2[:10]}")
 
     # Verify ZERO remaining Japanese hiragana/katakana/kanji in executable code across ALL 376,820 lines!
     jp_re = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
@@ -941,12 +1125,20 @@ def patch_envdata(game_dir: str) -> None:
 
 
 def restore_backups(game_dir: str) -> None:
-    for rel in ("mon_que.exe", "nscript.dat", os.path.join("system", "saveload_dummy.jpg")):
+    for rel in ("mon_que.exe", "nscript.dat"):
         dst = os.path.join(game_dir, rel)
         bak = dst + ".pre-savefix"
         if os.path.exists(bak):
             shutil.copy2(bak, dst)
             print(f"[RESTORE] Restored {rel} from backup")
+    sys_dir = os.path.join(game_dir, "system")
+    if os.path.isdir(sys_dir):
+        for fn in sorted(os.listdir(sys_dir)):
+            if fn.endswith(".pre-savefix"):
+                bak = os.path.join(sys_dir, fn)
+                dst = os.path.join(sys_dir, fn[:-len(".pre-savefix")])
+                shutil.copy2(bak, dst)
+                print(f"[RESTORE] Restored system/{os.path.basename(dst)} from backup")
     pad_dll = os.path.join(game_dir, "mgq_pad.dll")
     if os.path.exists(pad_dll):
         os.remove(pad_dll)
@@ -954,7 +1146,7 @@ def restore_backups(game_dir: str) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Apply MGQ Complete Trilogy Save-Anywhere + Bugfix + Controller Patch (v5.1)")
+    ap = argparse.ArgumentParser(description="Apply MGQ Complete Trilogy Save-Anywhere + Bugfix + Controller Patch (v6.1)")
     ap.add_argument("game_dir", help="Path to the MGQ Part 3 folder containing mon_que.exe and nscript.dat")
     ap.add_argument("--restore", action="store_true", help="Restore pre-patch backups and remove mgq_pad.dll")
     ap.add_argument("--no-controller", action="store_true", help="Skip installing mgq_pad.dll")
@@ -994,14 +1186,21 @@ def main() -> None:
         print(f"[PAD] Installed mgq_pad.dll (SHA-256: {sha256_file(src_dll)})")
 
     if not args.no_dummy_art:
-        src_art = os.path.join(repo_root, "assets", "system", "saveload_dummy.jpg")
-        dst_art = os.path.join(game_dir, "system", "saveload_dummy.jpg")
-        if os.path.exists(src_art) and os.path.isdir(os.path.dirname(dst_art)):
-            art_bak = dst_art + ".pre-savefix"
-            if os.path.exists(dst_art) and not os.path.exists(art_bak):
-                shutil.copy2(dst_art, art_bak)
-            shutil.copy2(src_art, dst_art)
-            print(f"[ART] Installed English 'No Data' system/saveload_dummy.jpg")
+        src_art_dir = os.path.join(repo_root, "assets", "system")
+        dst_sys_dir = os.path.join(game_dir, "system")
+        if os.path.isdir(src_art_dir) and os.path.isdir(dst_sys_dir):
+            art_count = 0
+            for fn in sorted(os.listdir(src_art_dir)):
+                if not fn.lower().endswith((".jpg", ".bmp", ".png")):
+                    continue
+                src_art = os.path.join(src_art_dir, fn)
+                dst_art = os.path.join(dst_sys_dir, fn)
+                art_bak = dst_art + ".pre-savefix"
+                if os.path.exists(dst_art) and not os.path.exists(art_bak):
+                    shutil.copy2(dst_art, art_bak)
+                shutil.copy2(src_art, dst_art)
+                art_count += 1
+            print(f"[ART] Installed {art_count} English UI bitmap assets in system/")
 
     print("\nDone! Your save/ directory was not modified.")
 

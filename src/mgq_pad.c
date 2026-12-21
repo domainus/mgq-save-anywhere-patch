@@ -1,40 +1,21 @@
 /*
- * mgq_pad.c (v2) — True Console-Native XInput Controller Support for Monster Girl Quest!
+ * mgq_pad.c (v3) — True Console-Native XInput Controller Support for Monster Girl Quest!
  *
- * Loaded automatically by patched mon_que.exe after ShowWindow(hMainWnd).
- * Reads NScripter's live active button table (spbtn / btn / exbtn) directly from process
- * memory so D-Pad AND Left Stick perform instant 2D directional focus-snapping across
- * EVERY menu, choice, battle command, skill list, town, world map, and save/load screen!
+ * Loaded automatically by patched mon_que.exe after ShowWindow(hMainWnd) on the GUI thread.
+ * Reads NScripter's live active button table (spbtn / btn / exbtn) and text-wait mode directly
+ * from process memory so D-Pad AND Left Stick perform instant 2D directional focus-snapping
+ * across EVERY menu, choice, battle command, skill list, town, world map, and save/load screen.
+ *
+ * v3 upgrades:
+ *   - Reliable dialogue advance: clicks safe dialogue-box center (320, 515) on A / X / D-Pad Down
+ *     (works during textbtnwait, mid-typing fast-forward, click waits, and unhiding text box) and
+ *     holds keyboard taps for 32ms so Proton/Gamescope never drops 0ms presses.
+ *   - Auto-hides the Windows mouse cursor during D-Pad / Left Stick / button navigation via a
+ *     lightweight WM_SETCURSOR window subclass; restores cursor instantly on Right Stick or real
+ *     physical mouse movement.
+ *   - 1-chord Quick-Save / Quick-Load from dialogue: LT + A opens Save, LT + B / LT + X opens Load.
  *
  * Zero CRT dependencies (imports KERNEL32.dll and USER32.dll only).
- *
- * Controls — Menus / Choices / Battles / Towns / World Map / Save-Load:
- *   D-Pad / Left Stick : Instant 2D directional snap between buttons (with auto-focus & wrap)
- *                        Auto-scrolls Save/Load list when pressing Up/Down past top/bottom slot
- *   A (Cross)          : Click highlighted button (Confirm / Select)
- *   B (Circle)         : Right Click (Back / Cancel / Close Menu)
- *   X (Square)         : Enter (Secondary Confirm)
- *   Y (Triangle)       : Wheel Up (Backlog / Scroll Up)
- *   LB / RB (L1 / R1)  : Page Up / Page Down (Scroll Save/Load, Backlog, Skill pages)
- *   RT (R2) hold       : Hold Ctrl (Fast-Forward Skip)
- *   Start (Menu)       : Escape (System Menu / Back)
- *   Back / View        : Alt+Enter (Toggle Fullscreen / Windowed)
- *   Right Stick        : Free analog mouse cursor anytime (hold LT for 0.35x precision aim)
- *
- * Controls — Dialogue Screens (textbtnwait):
- *   A / X / D-Pad Down : Advance dialogue cleanly (Enter) — or click focused mini-button
- *   B / Start          : Open System Menu (Right Click)
- *   Y / D-Pad Up       : Open Backlog (Wheel Up)
- *   D-Pad Left / Right : Snap across dialogue mini-buttons (WINDOW / SKIP / AUTO / SAVE / LOAD)
- *   LB (L1)            : Hide / Show Text Window (clicks WINDOW mini-button)
- *   RB (R1)            : Toggle Auto-Read (clicks AUTO mini-button)
- *   RT (R2) hold       : Hold Ctrl (Fast-Forward Skip)
- *   Right Stick        : Free analog mouse cursor
- *
- * Controls — Optional Win32 Dialogs (e.g. Desktop "Edit Comment"):
- *   A / X              : Confirm (OK / Enter)
- *   B / Start          : Explicit Cancel (IDNO / IDCANCEL)
- *   D-Pad / Left Stick : Arrow Keys
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -67,6 +48,10 @@ static int iabs32(int v) { return v < 0 ? -v : v; }
 #define NS_IN_TEXTWAIT    ((const volatile int *)0x00631ED0)
 
 #define MAX_NAV_BTNS 128
+
+/* Safe point inside main dialogue text box, far away from mini-buttons (x=544..769, y=419..437) */
+#define SAFE_DIALOGUE_X 320
+#define SAFE_DIALOGUE_Y 515
 
 typedef struct {
     int id;
@@ -112,8 +97,50 @@ typedef DWORD (WINAPI *PFN_XInputGetState)(DWORD dwUserIndex, MGQ_XINPUT_STATE *
 
 static volatile LONG g_initialized = 0;
 static volatile LONG g_stop = 0;
+static volatile LONG g_hide_cursor = 0;
+static volatile LONG g_synth_cx = -10000;
+static volatile LONG g_synth_cy = -10000;
+static volatile LONG g_synth_tick = 0;
+static WNDPROC g_orig_wndproc = NULL;
 static HWND g_main_hwnd = NULL;
 static HANDLE g_thread = NULL;
+
+/* Lightweight subclass on the game's main window to auto-hide cursor during gamepad navigation */
+static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    WNDPROC orig = g_orig_wndproc;
+    if (msg == WM_SETCURSOR) {
+        if (LOWORD(lp) == HTCLIENT && InterlockedCompareExchange(&g_hide_cursor, 0, 0) != 0) {
+            SetCursor(NULL);
+            return TRUE;
+        }
+    } else if (msg == WM_MOUSEMOVE) {
+        if (InterlockedCompareExchange(&g_hide_cursor, 0, 0) != 0) {
+            DWORD age = GetTickCount() - (DWORD)InterlockedCompareExchange(&g_synth_tick, 0, 0);
+            int mx = (int)(short)LOWORD(lp);
+            int my = (int)(short)HIWORD(lp);
+            int sx = (int)InterlockedCompareExchange(&g_synth_cx, 0, 0);
+            int sy = (int)InterlockedCompareExchange(&g_synth_cy, 0, 0);
+            if (age > 60u && (iabs32(mx - sx) > 6 || iabs32(my - sy) > 6)) {
+                /* Real physical mouse movement detected — restore visible cursor immediately */
+                InterlockedExchange(&g_hide_cursor, 0);
+                PostMessageA(hwnd, WM_SETCURSOR, (WPARAM)hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+            }
+        }
+    } else if (msg == WM_NCDESTROY) {
+        if (orig) {
+            SetWindowLongA(hwnd, GWL_WNDPROC, (LONG)(intptr_t)orig);
+            g_orig_wndproc = NULL;
+        }
+    }
+    return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static void set_cursor_hidden(HWND main_hwnd, BOOL hide) {
+    LONG want = hide ? 1 : 0;
+    if (InterlockedExchange(&g_hide_cursor, want) != want) {
+        PostMessageA(main_hwnd, WM_SETCURSOR, (WPARAM)main_hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+    }
+}
 
 static PFN_XInputGetState load_xinput(void) {
     static const char *dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
@@ -143,17 +170,18 @@ static void send_key(WORD vk, BOOL down) {
 
 static void tap_key(WORD vk) {
     send_key(vk, TRUE);
+    Sleep(32);
     send_key(vk, FALSE);
 }
 
 static void tap_alt_enter(void) {
-    INPUT in[4];
-    zero_mem(in, sizeof(in));
-    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_MENU;
-    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_RETURN;
-    in[2].type = INPUT_KEYBOARD; in[2].ki.wVk = VK_RETURN; in[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    in[3].type = INPUT_KEYBOARD; in[3].ki.wVk = VK_MENU;   in[3].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(4, in, sizeof(INPUT));
+    send_key(VK_MENU, TRUE);
+    Sleep(15);
+    send_key(VK_RETURN, TRUE);
+    Sleep(32);
+    send_key(VK_RETURN, FALSE);
+    Sleep(15);
+    send_key(VK_MENU, FALSE);
 }
 
 static void send_mouse_btn(DWORD flag) {
@@ -190,7 +218,7 @@ static BOOL cursor_targets_game(HWND main_hwnd, DWORD my_pid) {
 }
 
 /* Convert 800x600 NScripter coordinates -> screen coordinates and highlight hovered sprite */
-static void move_cursor_game_xy(HWND main_hwnd, int gx, int gy) {
+static void move_cursor_game_xy(HWND main_hwnd, int gx, int gy, BOOL hide_cursor) {
     RECT rc;
     if (!GetClientRect(main_hwnd, &rc)) return;
     int cw = rc.right - rc.left;
@@ -202,6 +230,10 @@ static void move_cursor_game_xy(HWND main_hwnd, int gx, int gy) {
     if (gy > 599) gy = 599;
     int cx = rc.left + (gx * cw) / 800;
     int cy = rc.top  + (gy * ch) / 600;
+    InterlockedExchange(&g_synth_cx, (LONG)cx);
+    InterlockedExchange(&g_synth_cy, (LONG)cy);
+    InterlockedExchange(&g_synth_tick, (LONG)GetTickCount());
+    set_cursor_hidden(main_hwnd, hide_cursor);
     POINT pt = { cx, cy };
     ClientToScreen(main_hwnd, &pt);
     SetCursorPos(pt.x, pt.y);
@@ -222,13 +254,18 @@ static BOOL get_cursor_game_xy(HWND main_hwnd, int *out_gx, int *out_gy) {
 }
 
 static void click_game_xy(HWND main_hwnd, DWORD my_pid, int gx, int gy) {
-    move_cursor_game_xy(main_hwnd, gx, gy);
+    move_cursor_game_xy(main_hwnd, gx, gy, TRUE);
     Sleep(18);
     if (cursor_targets_game(main_hwnd, my_pid)) {
         send_mouse_btn(MOUSEEVENTF_LEFTDOWN);
-        Sleep(25);
+        Sleep(28);
         send_mouse_btn(MOUSEEVENTF_LEFTUP);
     }
+}
+
+/* Advance dialogue reliably in textbtnwait, mid-typing fast-forward, click waits, or hidden-window mode */
+static void advance_dialogue(HWND main_hwnd, DWORD my_pid) {
+    click_game_xy(main_hwnd, my_pid, SAFE_DIALOGUE_X, SAFE_DIALOGUE_Y);
 }
 
 /* Snapshot active navigable buttons from NScripter's BSS button arrays.
@@ -372,9 +409,8 @@ static int navigate_dir(const NavBtn *btns, int n, int cur, int dx, int dy, BOOL
         int p = (btns[i].cx - cx) * dx + (btns[i].cy - cy) * dy;
         int c = iabs32((btns[i].cx - cx) * dy - (btns[i].cy - cy) * dx);
         if (p >= -6) continue;
-        /* Want the farthest button in the opposite direction, aligned with current column/row */
-        int score = p + c * 4; /* most negative p wins */
-        if (dx != 0 && c > 80) continue; /* don't wrap horizontally across unrelated rows */
+        int score = p + c * 4;
+        if (dx != 0 && c > 80) continue;
         if (score < wrap_score) {
             wrap_score = score;
             wrap = i;
@@ -415,9 +451,11 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
     WORD prev_btns = 0;
     WORD suppress_btns = 0;
     BYTE suppress_ls = 0;
+    BOOL suppress_lt = FALSE;
     BOOL suppress_rt = FALSE;
     BOOL was_focused = FALSE;
     BOOL was_in_dialog = FALSE;
+    BOOL was_in_textwait = FALSE;
     BOOL ctrl_down = FALSE;
 
     DWORD last_sig = 0;
@@ -457,17 +495,21 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
 
         if (!connected) {
             if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
+            set_cursor_hidden(g_main_hwnd, FALSE);
             prev_btns = 0;
             suppress_btns = 0;
             suppress_ls = 0;
+            suppress_lt = FALSE;
             suppress_rt = FALSE;
             was_focused = FALSE;
             was_in_dialog = FALSE;
+            was_in_textwait = FALSE;
             Sleep(250);
             continue;
         }
 
         WORD raw_btns = st.Gamepad.wButtons;
+        BOOL raw_lt = (st.Gamepad.bLeftTrigger > XINPUT_TRIGGER_THRESHOLD);
         BOOL raw_rt = (st.Gamepad.bRightTrigger > XINPUT_TRIGGER_THRESHOLD);
         BYTE raw_ls = 0;
         {
@@ -484,6 +526,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         if (fg) GetWindowThreadProcessId(fg, &fg_pid);
         if (!fg || fg_pid != my_pid) {
             if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
+            set_cursor_hidden(g_main_hwnd, FALSE);
             was_focused = FALSE;
             prev_btns = raw_btns;
             Sleep(50);
@@ -495,8 +538,10 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         /* Suppress held buttons, analog Left Stick, and RT across focus/dialog transitions until released */
         if (!was_focused || in_dialog != was_in_dialog) {
             if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
+            if (in_dialog) set_cursor_hidden(g_main_hwnd, FALSE);
             suppress_btns = raw_btns;
             suppress_ls = raw_ls;
+            suppress_lt = raw_lt;
             suppress_rt = raw_rt;
             rs_up.held = rs_dn.held = rs_lt.held = rs_rt.held = FALSE;
             rs_pgup.held = rs_pgdn.held = FALSE;
@@ -509,11 +554,13 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
 
         suppress_btns &= raw_btns;
         suppress_ls &= raw_ls;
+        if (!raw_lt) suppress_lt = FALSE;
         if (!raw_rt) suppress_rt = FALSE;
 
         WORD btns = (WORD)(raw_btns & ~suppress_btns);
         BYTE ls_dirs = (BYTE)(raw_ls & ~suppress_ls);
         WORD newly_pressed = (WORD)(btns & ~prev_btns);
+        BOOL lt_held = raw_lt && !suppress_lt;
         BOOL rt_now = raw_rt && !suppress_rt;
         DWORD now = GetTickCount();
 
@@ -524,7 +571,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         BOOL dir_rt = poll_repeat(&rs_rt, ((btns & XINPUT_GAMEPAD_DPAD_RIGHT) != 0) || ((ls_dirs & 0x08) != 0), now, 240, 90);
 
         if (in_dialog) {
-            /* Optional Win32 dialog handling (e.g. Desktop "Edit Comment" Input box) */
+            /* Optional Win32 dialog handling (e.g. Desktop "Set Comment" Input box) */
             if (dir_up) tap_key(VK_UP);
             if (dir_dn) tap_key(VK_DOWN);
             if (dir_lt) tap_key(VK_LEFT);
@@ -566,6 +613,15 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             continue;
         }
 
+        /* When entering dialogue mode from a menu, park cursor safely off mini-buttons */
+        if (in_textwait && !was_in_textwait) {
+            dialogue_mini_active = FALSE;
+            if (!using_free_cursor) {
+                move_cursor_game_xy(g_main_hwnd, SAFE_DIALOGUE_X, SAFE_DIALOGUE_Y, TRUE);
+            }
+        }
+        was_in_textwait = in_textwait;
+
         if (sig != last_sig) {
             keep_row_on_focus = (is_saveload && last_was_saveload);
             last_sig = sig;
@@ -586,25 +642,27 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 ? find_btn_at_xy(nav, nav_count, gx, gy) : -1;
             if (cur_at >= 0) {
                 focused_id = nav[cur_at].id;
+                set_cursor_hidden(g_main_hwnd, TRUE);
             } else {
                 int def_i = pick_default_btn(nav, nav_count, is_saveload);
                 if (def_i >= 0) {
                     focused_id = nav[def_i].id;
-                    move_cursor_game_xy(g_main_hwnd, nav[def_i].cx, nav[def_i].cy);
+                    move_cursor_game_xy(g_main_hwnd, nav[def_i].cx, nav[def_i].cy, TRUE);
                 }
             }
         }
 
-        /* Right Stick -> Free analog mouse cursor anytime (hold LT for 0.35x precision aim) */
+        /* Right Stick -> Free analog mouse cursor anytime (shows cursor; hold LT for 0.35x precision) */
         {
             float rx = (float)st.Gamepad.sThumbRX;
             float ry = (float)st.Gamepad.sThumbRY;
             float mag = fsqrt32(rx * rx + ry * ry);
             if (mag > (float)STICK_MOUSE_DEADZONE) {
                 using_free_cursor = TRUE;
+                set_cursor_hidden(g_main_hwnd, FALSE);
                 float norm = (mag - (float)STICK_MOUSE_DEADZONE) / (32767.0f - (float)STICK_MOUSE_DEADZONE);
                 if (norm > 1.0f) norm = 1.0f;
-                float speed = (st.Gamepad.bLeftTrigger > XINPUT_TRIGGER_THRESHOLD) ? 4.5f : 13.0f;
+                float speed = lt_held ? 4.5f : 13.0f;
                 float curve = norm * norm * speed;
                 accum_x += (rx / mag) * curve;
                 accum_y -= (ry / mag) * curve;
@@ -639,6 +697,31 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
 
         if (in_textwait) {
             /* ===== DIALOGUE MODE ===== */
+            /* 1-chord Quick-Save (LT + A) & Quick-Load (LT + B or LT + X) directly from dialogue! */
+            if (lt_held && (newly_pressed & XINPUT_GAMEPAD_A)) {
+                dialogue_mini_active = FALSE;
+                using_free_cursor = FALSE;
+                int s_idx = find_btn_by_id(nav, nav_count, 3); /* SAVE mini-button */
+                if (s_idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[s_idx].cx, nav[s_idx].cy);
+                else tap_key(VK_ESCAPE);
+                prev_btns = btns;
+                Sleep(16);
+                continue;
+            }
+            if (lt_held && (newly_pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X))) {
+                /* Require SAVE (ID 3) alongside LOAD (ID 4) so Monsterpedia/Lab RETURN (ID 4 alone) is never triggered! */
+                int s_idx = find_btn_by_id(nav, nav_count, 3);
+                int l_idx = find_btn_by_id(nav, nav_count, 4);
+                if (s_idx >= 0 && l_idx >= 0) {
+                    dialogue_mini_active = FALSE;
+                    using_free_cursor = FALSE;
+                    click_game_xy(g_main_hwnd, my_pid, nav[l_idx].cx, nav[l_idx].cy);
+                    prev_btns = btns;
+                    Sleep(16);
+                    continue;
+                }
+            }
+
             if (dir_lt || dir_rt) {
                 /* Snap across dialogue mini-buttons (WINDOW / SKIP / AUTO / SAVE / LOAD) */
                 using_free_cursor = FALSE;
@@ -651,44 +734,49 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     if (nxt >= 0) {
                         focused_id = nav[nxt].id;
                         dialogue_mini_active = TRUE;
-                        move_cursor_game_xy(g_main_hwnd, nav[nxt].cx, nav[nxt].cy);
+                        move_cursor_game_xy(g_main_hwnd, nav[nxt].cx, nav[nxt].cy, TRUE);
                     }
                 }
             }
             if (dir_up) {
                 dialogue_mini_active = FALSE;
+                set_cursor_hidden(g_main_hwnd, TRUE);
                 send_mouse_wheel(WHEEL_DELTA); /* Open Backlog */
             }
             if (dir_dn) {
                 dialogue_mini_active = FALSE;
-                tap_key(VK_RETURN); /* Advance dialogue */
+                using_free_cursor = FALSE;
+                advance_dialogue(g_main_hwnd, my_pid);
             }
 
-            /* A -> Click focused mini-button if selected, else advance dialogue cleanly! */
-            if ((newly_pressed & XINPUT_GAMEPAD_A) && stable_ticks >= 2) {
+            /* A -> Click focused mini-button if selected via Left/Right, else advance dialogue cleanly! */
+            if (newly_pressed & XINPUT_GAMEPAD_A) {
                 if (using_free_cursor && cursor_targets_game(g_main_hwnd, my_pid)) {
                     send_mouse_btn(MOUSEEVENTF_LEFTDOWN);
-                    Sleep(22);
+                    Sleep(28);
                     send_mouse_btn(MOUSEEVENTF_LEFTUP);
                 } else if (dialogue_mini_active) {
                     int idx = find_btn_by_id(nav, nav_count, focused_id);
                     if (idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[idx].cx, nav[idx].cy);
-                    else tap_key(VK_RETURN);
+                    else advance_dialogue(g_main_hwnd, my_pid);
                     dialogue_mini_active = FALSE;
                 } else {
-                    tap_key(VK_RETURN);
+                    advance_dialogue(g_main_hwnd, my_pid);
                 }
             }
             if (newly_pressed & XINPUT_GAMEPAD_X) {
                 dialogue_mini_active = FALSE;
-                tap_key(VK_RETURN);
+                using_free_cursor = FALSE;
+                advance_dialogue(g_main_hwnd, my_pid);
             }
             if (newly_pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)) {
                 dialogue_mini_active = FALSE;
-                tap_key(VK_ESCAPE); /* Open System Menu cleanly without relying on cursor position */
+                set_cursor_hidden(g_main_hwnd, TRUE);
+                tap_key(VK_ESCAPE); /* Open System Menu */
             }
             if (newly_pressed & XINPUT_GAMEPAD_Y) {
                 dialogue_mini_active = FALSE;
+                set_cursor_hidden(g_main_hwnd, TRUE);
                 send_mouse_wheel(WHEEL_DELTA); /* Open Backlog */
             }
             if (newly_pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) {
@@ -717,10 +805,11 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 int scroll = 0;
                 int nxt = navigate_dir(nav, nav_count, cur, dx, dy, is_saveload, &scroll);
                 if (scroll != 0) {
+                    set_cursor_hidden(g_main_hwnd, TRUE);
                     send_mouse_wheel(scroll);
                 } else if (nxt >= 0) {
                     focused_id = nav[nxt].id;
-                    move_cursor_game_xy(g_main_hwnd, nav[nxt].cx, nav[nxt].cy);
+                    move_cursor_game_xy(g_main_hwnd, nav[nxt].cx, nav[nxt].cy, TRUE);
                 }
             }
 
@@ -728,7 +817,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 if (using_free_cursor) {
                     if (cursor_targets_game(g_main_hwnd, my_pid)) {
                         send_mouse_btn(MOUSEEVENTF_LEFTDOWN);
-                        Sleep(22);
+                        Sleep(28);
                         send_mouse_btn(MOUSEEVENTF_LEFTUP);
                     }
                 } else {
@@ -744,15 +833,17 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 tap_key(VK_RETURN);
             }
             if (newly_pressed & XINPUT_GAMEPAD_B) {
+                set_cursor_hidden(g_main_hwnd, TRUE);
                 if (cursor_targets_game(g_main_hwnd, my_pid)) {
                     send_mouse_btn(MOUSEEVENTF_RIGHTDOWN);
-                    Sleep(22);
+                    Sleep(28);
                     send_mouse_btn(MOUSEEVENTF_RIGHTUP);
                 } else {
                     tap_key(VK_ESCAPE);
                 }
             }
             if (newly_pressed & XINPUT_GAMEPAD_START) {
+                set_cursor_hidden(g_main_hwnd, TRUE);
                 tap_key(VK_ESCAPE);
             }
             if (newly_pressed & XINPUT_GAMEPAD_Y) {
@@ -765,22 +856,23 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 tap_key(VK_NEXT);
             }
         } else {
-            /* ===== NO BUTTONS ACTIVE (Backlog scroll / Hidden text window / Cutscene click-wait) ===== */
+            /* ===== NO BUTTONS ACTIVE (Mid-typing text / Backlog scroll / Hidden text window / Cutscene click-wait) ===== */
             if (dir_up) send_mouse_wheel(WHEEL_DELTA);
             if (dir_dn) send_mouse_wheel(-WHEEL_DELTA);
             if (newly_pressed & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X)) {
-                if (cursor_targets_game(g_main_hwnd, my_pid)) {
+                if (using_free_cursor && cursor_targets_game(g_main_hwnd, my_pid)) {
                     send_mouse_btn(MOUSEEVENTF_LEFTDOWN);
-                    Sleep(22);
+                    Sleep(28);
                     send_mouse_btn(MOUSEEVENTF_LEFTUP);
                 } else {
-                    tap_key(VK_RETURN);
+                    advance_dialogue(g_main_hwnd, my_pid);
                 }
             }
             if (newly_pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)) {
+                set_cursor_hidden(g_main_hwnd, TRUE);
                 if (cursor_targets_game(g_main_hwnd, my_pid)) {
                     send_mouse_btn(MOUSEEVENTF_RIGHTDOWN);
-                    Sleep(22);
+                    Sleep(28);
                     send_mouse_btn(MOUSEEVENTF_RIGHTUP);
                 } else {
                     tap_key(VK_ESCAPE);
@@ -810,12 +902,24 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
     return 0;
 }
 
+/* Called on the main GUI thread by mon_que.exe Hook 6 right after ShowWindow(hMainWnd) */
 __declspec(dllexport) void WINAPI mgq_pad_init(HWND main_hwnd) {
-    if (!main_hwnd) return;
+    if (!main_hwnd || !IsWindow(main_hwnd)) return;
     if (InterlockedCompareExchange(&g_initialized, 1, 0) != 0) return;
+
+    /* Pin DLL in process address space so subclass proc and worker thread can never be unmapped */
+    HMODULE hSelf = NULL;
+    GetModuleHandleExA(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        (LPCSTR)(void *)mgq_pad_init,
+        &hSelf);
+
     g_main_hwnd = main_hwnd;
     g_stop = 0;
-    g_thread = CreateThread(NULL, 0, pad_thread_proc, NULL, 0, NULL);
+    WNDPROC prev = (WNDPROC)(intptr_t)SetWindowLongA(main_hwnd, GWL_WNDPROC, (LONG)(intptr_t)mgq_wndproc);
+    if (prev) g_orig_wndproc = prev;
+    HANDLE th = CreateThread(NULL, 0, pad_thread_proc, NULL, 0, NULL);
+    if (th) g_thread = th;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
@@ -823,10 +927,6 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_DETACH) {
         g_stop = 1;
-        if (g_thread) {
-            CloseHandle(g_thread);
-            g_thread = NULL;
-        }
     }
     return TRUE;
 }
