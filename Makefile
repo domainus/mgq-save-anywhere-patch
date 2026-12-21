@@ -1,0 +1,14 @@
+CC := i686-w64-mingw32-gcc
+CFLAGS := -O2 -Wall -Wextra -fno-ident
+LDFLAGS := -shared -nostdlib -e _DllMain@12 -Wl,--kill-at -s -luser32 -lkernel32
+
+.PHONY: all clean
+
+all: dist/mgq_pad.dll
+
+dist/mgq_pad.dll: src/mgq_pad.c
+	@mkdir -p dist
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+clean:
+	rm -f dist/mgq_pad.dll

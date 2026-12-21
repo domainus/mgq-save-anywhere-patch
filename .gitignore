@@ -1,0 +1,10 @@
+*.nsa
+*.exe
+*.dat
+*.sav
+*.bmp
+*.pre-savefix
+envdata
+save/
+__pycache__/
+*.pyc
