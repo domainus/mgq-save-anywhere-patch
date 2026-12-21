@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Monster Girl Quest! Complete Trilogy (RogueTranslations v1.1, Jan 2, 2014)
-Save-Anywhere, Bugfix, Full English Polish & Native XInput Controller Patcher (v6.1)
+Save-Anywhere, Bugfix, Full English Polish & Native XInput Controller Patcher (v6.2)
 
 Usage:
   python3 apply_patch.py "/path/to/もんむす・くえすと！終章"
@@ -158,8 +158,8 @@ def patch_exe(src_exe: str, out_exe: str, town_map_entries: list[tuple[int, int]
             f"Unexpected .patch geometry: {(hex(vsize), hex(vaddr), hex(rsize), hex(raddr))}")
     require(len(exe) == raddr + rsize, "Unexpected trailing bytes after .patch")
 
-    # Extend .patch SizeOfRawData from 0x378 -> 0xA00 (exact multiple of FileAlignment 0x200, inside VirtualSize 0x1000)
-    NEW_RSIZE = 0xA00
+    # Extend .patch SizeOfRawData from 0x378 -> 0xC00 (exact multiple of FileAlignment 0x200, inside VirtualSize 0x1000)
+    NEW_RSIZE = 0xC00
     exe.extend(b"\x00" * (NEW_RSIZE - rsize))
     struct.pack_into("<I", exe, patch_hdr + 16, NEW_RSIZE)
     PATCH_VA = 0x400000 + vaddr  # 0x781000
@@ -558,6 +558,43 @@ def patch_exe(src_exe: str, out_exe: str, town_map_entries: list[tuple[int, int]
                b"\xE9" + struct.pack("<i", TRAMP7_VA - (0x433B57 + 5)) + b"\x90", "hook7")
 
     # --------------------------------------------------------------------------
+    # Hook 8 (0x781095 -> 0x781A00): Collapse trailing odd-length padding double-space ("  @" / "  \")
+    # Original at 0x781095 (6 bytes): 01 6c 24 2c 58 c3  (add [esp+0x2c], ebp; pop eax; ret)
+    # Eliminates the extra 2nd space appended by 0x460038 on ~12,903 odd-length '@' / '\' lines!
+    # --------------------------------------------------------------------------
+    TRAMP8_VA = PATCH_VA + 0xA00
+    def build_tramp8(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
+        emit(b"\x53")                                               # push ebx
+        emit(b"\x8B\x44\x24\x38")                                   # mov eax, [esp+0x38] (idx)
+        emit(b"\x8B\x5C\x24\x28")                                   # mov ebx, [esp+0x28] (buf)
+        emit(b"\x66\x81\x3C\x03\x20\x20")                           # cmp word [ebx+eax], 0x2020 ("  ")
+        jcc8(0x75, "full_adv")                                      # jne full_adv
+        emit(b"\x8A\x44\x03\x02")                                   # mov al, byte [ebx+eax+2]
+        emit(b"\x3C\x40")                                           # cmp al, '@'
+        jcc8(0x74, "half_adv")
+        emit(b"\x3C\x5C")                                           # cmp al, '\'
+        jcc8(0x74, "half_adv")
+        emit(b"\x84\xC0")                                           # test al, al
+        jcc8(0x75, "full_adv")
+        label("half_adv")
+        emit(b"\x5B")                                               # pop ebx
+        emit(b"\x89\xE8")                                           # mov eax, ebp
+        emit(b"\xD1\xE8")                                           # shr eax, 1 (1 single space!)
+        emit(b"\x01\x44\x24\x2C")                                   # add [esp+0x2c], eax
+        emit(b"\x58\xC3")                                           # pop eax; ret
+        label("full_adv")
+        emit(b"\x5B")                                               # pop ebx
+        emit(b"\x01\x6C\x24\x2C")                                   # add [esp+0x2c], ebp
+        emit(b"\x58\xC3")                                           # pop eax; ret
+
+    tramp8 = assemble(TRAMP8_VA, build_tramp8)
+    place(0xA00, tramp8, 0x80, "tramp8")
+    orig_781095 = bytes.fromhex("016c242c58c3")
+    raw_781095 = raddr + 0x95
+    require(exe[raw_781095:raw_781095+6] == orig_781095, "Unexpected bytes at 0x781095")
+    exe[raw_781095:raw_781095+6] = b"\xE9" + struct.pack("<i", TRAMP8_VA - (PATCH_VA + 0x95 + 5)) + b"\x90"
+
+    # --------------------------------------------------------------------------
     # Translate Japanese Input dialog strings in .rdata (CP932) & .rsrc (UTF-16LE)
     # --------------------------------------------------------------------------
     jp_title = "文字列入力".encode("cp932") + b"\x00"
@@ -732,6 +769,42 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         replace_exact(idx + 1, idx + 1, [ns])
         fixed_dots += 1
     require(fixed_dots == 90, f"Expected 90 '..' dialogue lines fixed, got {fixed_dots}")
+
+    # 2d. Clean trailing extra periods (4/5-dot ellipses '....'/'.....' -> '...'), mid/end double
+    #     spaces ('  ' -> ' '), stray spaces before punctuation (' !', ' ?', ' ,word', ' .'), and
+    #     fullwidth spaces in '>' dialogue lines — exact 0-byte shift by placing reclaimed spaces
+    #     AFTER the line's final '\' or '@' terminator (skipped as whitespace by NScripter)!
+    dot45_re = re.compile(r"(?<!\.)\.{4,5}(?!\.)")
+    end_term_re = re.compile(r"^(.*?)([\\@])([ \u3000]*)$")
+    cleaned_dlg = 0
+    for idx in range(orig_line_count):
+        bline = raw_lines[idx]
+        if not bline.startswith(b">"):
+            continue
+        s = bline.decode("cp932").rstrip("\n")
+        m = end_term_re.match(s)
+        if not m:
+            continue
+        body, term, trail = m.group(1), m.group(2), m.group(3)
+        nb = body
+        nb = nb.replace("\u3000", " ")
+        nb = dot45_re.sub("...", nb)
+        nb = re.sub(r" {2,}", " ", nb)
+        nb = re.sub(r" ([!?])", r"\1", nb)
+        nb = re.sub(r" ,(\S)", r", \1", nb)
+        nb = re.sub(r" \.(?!\.)", ".", nb)
+        nb = re.sub(r" {2,}", " ", nb)
+        ntrail = trail.replace("\u3000", "  ")
+        if nb != body or ntrail != trail:
+            orig_len = len(s.encode("cp932"))
+            new_core = nb + term + ntrail
+            diff = orig_len - len(new_core.encode("cp932"))
+            require(diff >= 0, f"Dialogue cleanup grew L{idx+1}: {s!r} -> {new_core!r}")
+            final_s = new_core + (" " * diff)
+            require(len(final_s.encode("cp932")) == orig_len, f"Length mismatch at L{idx+1}")
+            raw_lines[idx] = final_s.encode("cp932") + b"\n"
+            cleaned_dlg += 1
+    require(cleaned_dlg >= 580, f"Expected >=580 dialogue cleanup lines, got {cleaned_dlg}")
 
     # 3. Battle menus (all 7 entries including *cmd_onedarib page 2, exact byte count -> 0 shift)
     battle_entries = [
@@ -1146,7 +1219,7 @@ def restore_backups(game_dir: str) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Apply MGQ Complete Trilogy Save-Anywhere + Bugfix + Controller Patch (v6.1)")
+    ap = argparse.ArgumentParser(description="Apply MGQ Complete Trilogy Save-Anywhere + Bugfix + Controller Patch (v6.2)")
     ap.add_argument("game_dir", help="Path to the MGQ Part 3 folder containing mon_que.exe and nscript.dat")
     ap.add_argument("--restore", action="store_true", help="Restore pre-patch backups and remove mgq_pad.dll")
     ap.add_argument("--no-controller", action="store_true", help="Skip installing mgq_pad.dll")

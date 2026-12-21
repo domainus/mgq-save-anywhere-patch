@@ -1,4 +1,4 @@
-# Monster Girl Quest! Complete Trilogy — Save Anywhere, Gamescope Save UI, Bugfix & Console-Native Controller Patch (v6.1)
+# Monster Girl Quest! Complete Trilogy — Save Anywhere, Gamescope Save UI, Bugfix & Console-Native Controller Patch (v6.2)
 
 A deterministic, SHA-256-verified binary + script patcher, 18 English UI bitmap replacements, and a zero-CRT XInput controller DLL for **Monster Girl Quest! Final Chapter / Complete Trilogy** running RogueTranslations' **Complete Updated Patch v1.1** (Jan 2, 2014, word-wrap `mon_que.exe`).
 
@@ -42,7 +42,8 @@ Secondary Win32 `#32770` popups (`yesnobox` / `input`) get hidden behind the ful
 - **100% English UI art & script + typo/bug fixes:**
   - Replaces all **18 remaining Japanese `system/` bitmaps** (calligraphic `"No Data"` `saveload_dummy.jpg`, 9 `menu_*.jpg` hover buttons, 6 `config_*.jpg` headers, and 2 `mini_menu_*.jpg` buttons).
   - Translates all remaining Japanese Monsterpedia names (7 lines), Mod Library battle lines (48 lines), Win32 `.rsrc` dialog template (`Input` / `OK`), and all 3 native Input validation error messages (`0x482DDC`, `0x482E04`, `0x482E28`). Verified **0 Japanese executable lines remaining**.
-  - Fixes 4 original script syntax bugs (`L17000`, `L325507`, `L325509`, `L372755`), 5 stray period typos, and **all 90 `..` two-dot ellipsis typos** (0-byte shift across `L1..371,050`, 0 remaining).
+  - **Hook 8 (`0x781095 -> 0x781A00`):** Collapses trailing odd-length padding double-spaces (`"  @"` / `"  \"`) into 1 normal space, fixing ~12,903 `@` dialogue gaps.
+  - Fixes 4 original script syntax bugs (`L17000`, `L325507`, `L325509`, `L372755`), 5 stray period typos, all 90 `..` two-dot ellipses, and **585** extra-period (`....`/`.....`), double-space, and stray-space-before-punctuation dialogue typos (0-byte shift across `L1..371,050`).
 
 ### 5. Console-Native XInput Controller Support (`mgq_pad.dll` v3)
 - **Hook 6 (`0x461E82 -> 0x781720`):** Loads `mgq_pad.dll` (18 KB, zero-CRT, pinned for process lifetime, imports only `KERNEL32.dll` + `USER32.dll`) after `ShowWindow(hMainWnd)` and passes `hMainWnd` to `mgq_pad_init`.
@@ -96,8 +97,8 @@ make clean && make
 
 ---
 
-## Verified Output SHA-256 Checksums (v6.1)
-- `mon_que.exe`: `0274622e29c1ce00983f89674b2fcbe40ecdd0b92957227ed6e31d6253645af4`
-- `nscript.dat`: `f1232d2988b60f2e082cafbd6e136d3042fd576a3197821ed89638dad17251f9`
+## Verified Output SHA-256 Checksums (v6.2)
+- `mon_que.exe`: `c07e11e4c67e17fc99b251fad79b1a5d444b9e1c031334d6aa484b729744aa13`
+- `nscript.dat`: `9e806c78a345fa247078c0f9ffb88440806cf68cb260e41a942b0a8d5122c49f`
 - `mgq_pad.dll`: `3dbbee8acf65ed71ace66783abb348369e75f228fb3f70f4b5b9e644734ab000`
 - `system/saveload_dummy.jpg`: `2086b5057e1ed5ae14f6281a80d82fa9af83fcab2afe072b90b682875492e330`
