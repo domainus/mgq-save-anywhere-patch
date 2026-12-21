@@ -1,15 +1,52 @@
 #!/usr/bin/env python3
 """
 Monster Girl Quest! Complete Trilogy (RogueTranslations v1.1, Jan 2, 2014)
-Save-Anywhere, Bugfix, Full English Polish & Native XInput Controller Patcher (v6.2)
+Save-Anywhere, Bugfix & Complete English Polish Patcher (v4)
 
-Usage:
-  python3 apply_patch.py "/path/to/もんむす・くえすと！終章"
-  python3 apply_patch.py "/path/to/もんむす・くえすと！終章" --restore
+Engine patches (mon_que.exe — .patch section extended 0x378 -> 0xA00 inside VirtualSize 0x1000):
+  1. Hook 1 (0x45FFE1 -> 0x781380): Calls native savepoint() (0x442E80) on '>' English
+     dialogue pages after clearing pending newpage_flag, matching Japanese text behavior.
+  2. Hook 2 (0x42E70B -> 0x781400): Clamps negative mid() lengths to 0 and strips any
+     dangling trailing CP932 lead byte before NUL termination.
+  3. Hook 3 (0x4608B0 -> 0x781480): Binary-searches a sorted 84-entry table of exact script
+     byte offsets for all town (*city*_main) and world-map (*map*_2) entries and calls
+     savepoint() on entry with ZERO byte-offset shift in nscript.dat (100% legacy save compat).
+  4. Hook 4 (0x4355D7 -> 0x781500): Calls savepoint() at the start of every `csel` command
+     (with script cursor pointing at `csel` via [0x62F54C]) covering all 117 choice menus.
+  5. Hook 5 (0x442C96 -> 0x781580, 0x42543C -> 0x781600, helper 0x781640): Atomic temp-file
+     writes (<dst>.tmp -> fwrite -> check count & fclose == 0 -> MoveFileExA replace, or
+     DeleteFileA on error) for BOTH saveN.dat and gloval.sav so failed writes never corrupt
+     existing saves.
+  6. Localization & Font fixes:
+     - Translates CP932 "文字列入力" -> "Comment" (.rdata), UTF-16LE "文字列入力" -> "Input"
+       and "決定" -> "OK" (.rsrc DLGTEMPLATE), plus all 3 input validation error messages
+       (0x482DDC, 0x482E04, 0x482E28).
+     - Replaces CP932 "ＭＳ ゴシック" with pure ASCII "MS Gothic" (4 offsets) to eliminate
+       proportional font fallback / broken kerning on non-JP Wine/Proton/SteamOS locales.
+
+Script patches (nscript.dat — exact 376,820 lines; 0-byte shift across lines 1..371050):
+  1. Updates intro translator notice (L105..116).
+  2. Adds explicit `savepoint` checkpoints at all 5 story map menus and all 7 battle menus
+     (including *cmd_onedarib page 2), and preserves %onedari_page when returning from Save/Load.
+  3. Sets pure ASCII `defaultfont "MS Gothic"` (L304030).
+  4. Uses dedicated unused local flags (%190 in_menu, %191 in_saveload) for live screenshot
+     capture so thumbnails never collide with Request menu sprites 501..508 or submenu returns.
+  5. Pure ASCII zero-padded slot numbers (001..100) and timestamps (MM/DD HH:MM), dynamic
+     header-length comment parsing (preserves unlimited commas, empty fields & legacy saves),
+     non-empty fallback, and even-byte padding before `strsp` / `:s/`.
+  6. *save_yesno removes Japanese ruby-stripper (preserves '(' / ')'), adds "Save" empty
+     fallback before `input`, allows 1-byte ASCII input, and checks `getret` after `savegame`
+     before updating saveN.bmp, global comment metadata, or %savenew.
+  7. Fixes 3 stray double-quote syntax bugs (L17000, L325507, L325509), translates 7 remaining
+     Monsterpedia names (L311432..338638) and 48 Mod Library lines (L371051..373942) including
+     the missing `mov $sel1,"` bug on L372755 (0 Japanese executable lines remaining).
 """
-import argparse
 import hashlib
 import os
+import re
+import struct
+import sys
+import argparse
 import re
 import shutil
 import stat
@@ -25,14 +62,6 @@ EXPECTED_NSC_SIZE = 11255467
 def require(cond: bool, msg: str) -> None:
     if not cond:
         raise RuntimeError(msg)
-
-
-def sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def compute_town_map_offsets(src_nsc: str) -> list[tuple[int, int]]:
@@ -558,41 +587,170 @@ def patch_exe(src_exe: str, out_exe: str, town_map_entries: list[tuple[int, int]
                b"\xE9" + struct.pack("<i", TRAMP7_VA - (0x433B57 + 5)) + b"\x90", "hook7")
 
     # --------------------------------------------------------------------------
-    # Hook 8 (0x781095 -> 0x781A00): Collapse trailing odd-length padding double-space ("  @" / "  \")
-    # Original at 0x781095 (6 bytes): 01 6c 24 2c 58 c3  (add [esp+0x2c], ebp; pop eax; ret)
-    # Eliminates the extra 2nd space appended by 0x460038 on ~12,903 odd-length '@' / '\' lines!
+    # Hook 8 (0x78106D -> 0x781A00): Clean cursor advance for trailing odd-length padding
+    #   Original at 0x78106D (5 bytes): 50 8b 44 24 2c  (push eax; mov eax, [esp+0x2c])
+    #   - Trailing padding "  @" / "  \" / "  \0" wrapped to X==left_margin -> advance 0 (flush-left cursor!)
+    #   - Trailing padding "  @" / "  \" / "  \0" mid-line -> advance ebp>>1 (single space before cursor!)
+    #   - Wrapped word leading space (' ') at X==left_margin -> advance ebp>>1 (original RogueTranslations)
+    #   - Normal pair -> advance ebp
     # --------------------------------------------------------------------------
     TRAMP8_VA = PATCH_VA + 0xA00
     def build_tramp8(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
+        emit(b"\x50")                                               # push eax
         emit(b"\x53")                                               # push ebx
         emit(b"\x8B\x44\x24\x38")                                   # mov eax, [esp+0x38] (idx)
         emit(b"\x8B\x5C\x24\x28")                                   # mov ebx, [esp+0x28] (buf)
         emit(b"\x66\x81\x3C\x03\x20\x20")                           # cmp word [ebx+eax], 0x2020 ("  ")
-        jcc8(0x75, "full_adv")                                      # jne full_adv
+        jcc8(0x75, "check_margin")                                  # jne check_margin
         emit(b"\x8A\x44\x03\x02")                                   # mov al, byte [ebx+eax+2]
         emit(b"\x3C\x40")                                           # cmp al, '@'
-        jcc8(0x74, "half_adv")
+        jcc8(0x74, "is_trail_pad")
         emit(b"\x3C\x5C")                                           # cmp al, '\'
-        jcc8(0x74, "half_adv")
+        jcc8(0x74, "is_trail_pad")
         emit(b"\x84\xC0")                                           # test al, al
-        jcc8(0x75, "full_adv")
-        label("half_adv")
-        emit(b"\x5B")                                               # pop ebx
-        emit(b"\x89\xE8")                                           # mov eax, ebp
-        emit(b"\xD1\xE8")                                           # shr eax, 1 (1 single space!)
-        emit(b"\x01\x44\x24\x2C")                                   # add [esp+0x2c], eax
-        emit(b"\x58\xC3")                                           # pop eax; ret
+        jcc8(0x75, "check_margin")
+        label("is_trail_pad")
+        emit(b"\x8B\x44\x24\x30")                                   # mov eax, [esp+0x30] (current X)
+        emit(b"\x3B\x05" + struct.pack("<I", 0x55E2C8))             # cmp eax, [0x55e2c8] (left_margin)
+        jcc8(0x74, "zero_adv")                                      # je zero_adv (wrapped "  @" -> flush left!)
+        jmp8("half_adv")
+        label("check_margin")
+        emit(b"\x8B\x44\x24\x30")                                   # mov eax, [esp+0x30] (current X)
+        emit(b"\x3B\x05" + struct.pack("<I", 0x55E2C8))             # cmp eax, [0x55e2c8] (left_margin)
+        jcc8(0x75, "full_adv")                                      # jne full_adv
+        emit(b"\x8B\x44\x24\x38")                                   # mov eax, [esp+0x38] (idx)
+        emit(b"\x80\x3C\x03\x20")                                   # cmp byte [ebx+eax], 0x20
+        jcc8(0x74, "half_adv")                                      # je half_adv
         label("full_adv")
         emit(b"\x5B")                                               # pop ebx
         emit(b"\x01\x6C\x24\x2C")                                   # add [esp+0x2c], ebp
         emit(b"\x58\xC3")                                           # pop eax; ret
+        label("half_adv")
+        emit(b"\x5B")                                               # pop ebx
+        emit(b"\x89\xE8")                                           # mov eax, ebp
+        emit(b"\xD1\xE8")                                           # shr eax, 1
+        emit(b"\x01\x44\x24\x2C")                                   # add [esp+0x2c], eax
+        emit(b"\x58\xC3")                                           # pop eax; ret
+        label("zero_adv")
+        emit(b"\x5B\x58\xC3")                                       # pop ebx; pop eax; ret
 
     tramp8 = assemble(TRAMP8_VA, build_tramp8)
-    place(0xA00, tramp8, 0x80, "tramp8")
-    orig_781095 = bytes.fromhex("016c242c58c3")
-    raw_781095 = raddr + 0x95
-    require(exe[raw_781095:raw_781095+6] == orig_781095, "Unexpected bytes at 0x781095")
-    exe[raw_781095:raw_781095+6] = b"\xE9" + struct.pack("<i", TRAMP8_VA - (PATCH_VA + 0x95 + 5)) + b"\x90"
+    place(0xA00, tramp8, 0x60, "tramp8")
+    orig_78106d = bytes.fromhex("508b44242c")
+    raw_78106d = raddr + 0x6D
+    require(exe[raw_78106d:raw_78106d+5] == orig_78106d, "Unexpected bytes at 0x78106D")
+    exe[raw_78106d:raw_78106d+5] = b"\xE9" + struct.pack("<i", TRAMP8_VA - (PATCH_VA + 0x6D + 5))
+
+    # --------------------------------------------------------------------------
+    # Hook 9 (0x781289 -> 0x781A60): Fix RogueTranslations TextOutA->TextOutW wrapper
+    #   Original at 0x781289 (6 bytes): 81 ec f0 00 00 00  (sub esp, 0xf0)
+    #   Fixes TWO GDI rendering bugs across ALL 4 text renderers (dialogue, strsp, :s/, backlog):
+    #   1) Line-start space stripping (0x78105D / 0x7811AA) sets buf[1] = 0x00 (NUL) while passing
+    #      cchString = 2; original 0x7812C7 blindly passed 2 to MultiByteToWideChar & TextOutW,
+    #      rendering U+0000 as a literal floating dot '·' (e.g. after L626 "abuse you freely.")!
+    #   2) CP932 branch (0x781322) passed byte count 2 instead of MultiByteToWideChar's returned
+    #      WCHAR count (1 for 2-byte glyphs like ♪/♥/☆), rendering uninitialized stack wbuf[1]!
+    #   Now stops at first NUL (bounded by cchString <= 16), passes actual byte count to
+    #   MultiByteToWideChar, and passes exact returned WCHAR count to TextOutW (skipping if 0).
+    # --------------------------------------------------------------------------
+    TRAMP9_VA = PATCH_VA + 0xA60
+    def build_tramp9(emit, label, jmp32, call32, jcc32, jcc8, jmp8):
+        # __stdcall BOOL hook_TextOutA(HDC hdc, int x, int y, LPCSTR lpString, int cchString)
+        # [ebp+0x08]=hdc, [ebp+0x0C]=x, [ebp+0x10]=y, [ebp+0x14]=lpString, [ebp+0x18]=cchString
+        # [ebp-0x20..-0x01]=WCHAR wbuf[16], [ebp-0x40..-0x21]=char ansi[32]
+        emit(b"\x55\x89\xE5\x83\xEC\x40")                           # push ebp; mov ebp,esp; sub esp,0x40
+        emit(b"\x53\x51\x52\x56\x57")                               # push ebx,ecx,edx,esi,edi
+        emit(b"\x8B\x75\x14")                                       # mov esi, [ebp+0x14] (lpString)
+        emit(b"\x8B\x4D\x18")                                       # mov ecx, [ebp+0x18] (cchString)
+        emit(b"\x85\xF6")                                           # test esi, esi
+        jcc32(0x84, "ret_true")
+        emit(b"\x85\xC9")                                           # test ecx, ecx
+        jcc32(0x8E, "ret_true")                                     # jle ret_true
+        emit(b"\x83\xF9\x10")                                       # cmp ecx, 16
+        jcc8(0x7E, "len_ok")
+        emit(b"\xB9\x10\x00\x00\x00")                               # mov ecx, 16
+        label("len_ok")
+        emit(b"\x8A\x1E")                                           # mov bl, [esi]
+        emit(b"\x84\xDB")                                           # test bl, bl
+        jcc32(0x84, "ret_true")
+        # CP932 lead byte check matching original 0x78129C..0x7812A9: [0x80..0x9F] or [0xE0..0xFF]
+        emit(b"\x80\xFB\x80")                                       # cmp bl, 0x80
+        jcc8(0x72, "cp1252")                                        # jb cp1252
+        emit(b"\x80\xFB\xA0")                                       # cmp bl, 0xA0
+        jcc8(0x72, "cp932")                                         # jb cp932
+        emit(b"\x80\xFB\xE0")                                       # cmp bl, 0xE0
+        jcc8(0x73, "cp932")                                         # jae cp932
+        label("cp1252")
+        emit(b"\x8D\x7D\xC0")                                       # lea edi, [ebp-0x40] (ansi)
+        emit(b"\x31\xD2")                                           # xor edx, edx (actual_len)
+        label("copy_loop")
+        emit(b"\x39\xCA")                                           # cmp edx, ecx
+        jcc8(0x7D, "copy_done")                                     # jge copy_done
+        emit(b"\x8A\x04\x16")                                       # mov al, [esi+edx]
+        emit(b"\x84\xC0")                                           # test al, al
+        jcc8(0x74, "copy_done")                                     # jz copy_done (stop before NUL!)
+        emit(b"\x3C\x80")                                           # cmp al, 0x80
+        jcc8(0x72, "store_byte")
+        emit(b"\x04\x20")                                           # add al, 0x20 (RogueTranslations accent map)
+        label("store_byte")
+        emit(b"\x88\x04\x17")                                       # mov [edi+edx], al
+        emit(b"\x42")                                               # inc edx
+        jmp8("copy_loop")
+        label("copy_done")
+        emit(b"\x85\xD2")                                           # test edx, edx
+        jcc8(0x74, "ret_true")
+        emit(b"\x8D\x45\xE0")                                       # lea eax, [ebp-0x20] (wbuf)
+        emit(b"\x6A\x10")                                           # push 16
+        emit(b"\x50")                                               # push wbuf
+        emit(b"\x52")                                               # push actual_len
+        emit(b"\x57")                                               # push ansi
+        emit(b"\x6A\x00")                                           # push 0
+        emit(b"\x68\xE4\x04\x00\x00")                               # push 1252 (CP1252)
+        emit(b"\xFF\x15" + struct.pack("<I", 0x47822C))             # call [MultiByteToWideChar]
+        jmp8("draw_wide")
+        label("cp932")
+        emit(b"\x31\xD2")                                           # xor edx, edx
+        label("scan932")
+        emit(b"\x39\xCA")                                           # cmp edx, ecx
+        jcc8(0x7D, "scan932_done")
+        emit(b"\x80\x3C\x16\x00")                                   # cmp byte [esi+edx], 0
+        jcc8(0x74, "scan932_done")
+        emit(b"\x42")                                               # inc edx
+        jmp8("scan932")
+        label("scan932_done")
+        emit(b"\x85\xD2")                                           # test edx, edx
+        jcc8(0x74, "ret_true")
+        emit(b"\x8D\x45\xE0")                                       # lea eax, [ebp-0x20] (wbuf)
+        emit(b"\x6A\x10")                                           # push 16
+        emit(b"\x50")                                               # push wbuf
+        emit(b"\x52")                                               # push actual_len
+        emit(b"\x56")                                               # push lpString
+        emit(b"\x6A\x00")                                           # push 0
+        emit(b"\x68\xA4\x03\x00\x00")                               # push 932 (CP932)
+        emit(b"\xFF\x15" + struct.pack("<I", 0x47822C))             # call [MultiByteToWideChar]
+        label("draw_wide")
+        emit(b"\x85\xC0")                                           # test eax, eax
+        jcc8(0x7E, "ret_true")                                      # jle ret_true
+        emit(b"\x8D\x5D\xE0")                                       # lea ebx, [ebp-0x20] (wbuf)
+        emit(b"\x50")                                               # push eax (exact WCHAR count!)
+        emit(b"\x53")                                               # push wbuf
+        emit(b"\xFF\x75\x10")                                       # push y
+        emit(b"\xFF\x75\x0C")                                       # push x
+        emit(b"\xFF\x75\x08")                                       # push hdc
+        emit(b"\xFF\x15" + struct.pack("<I", 0x478510))             # call [TextOutW]
+        jmp8("done")
+        label("ret_true")
+        emit(b"\xB8\x01\x00\x00\x00")                               # mov eax, 1
+        label("done")
+        emit(b"\x5F\x5E\x5A\x59\x5B")                               # pop edi,esi,edx,ecx,ebx
+        emit(b"\x89\xEC\x5D\xC2\x14\x00")                           # mov esp,ebp; pop ebp; ret 0x14
+
+    tramp9 = assemble(TRAMP9_VA, build_tramp9)
+    place(0xA60, tramp9, 0x160, "tramp9")
+    orig_781289 = bytes.fromhex("81ecf0000000")
+    raw_781289 = raddr + 0x289
+    require(exe[raw_781289:raw_781289+6] == orig_781289, "Unexpected bytes at 0x781289")
+    exe[raw_781289:raw_781289+6] = b"\xE9" + struct.pack("<i", TRAMP9_VA - (PATCH_VA + 0x289 + 5)) + b"\x90"
 
     # --------------------------------------------------------------------------
     # Translate Japanese Input dialog strings in .rdata (CP932) & .rsrc (UTF-16LE)
@@ -739,6 +897,8 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
     replace_exact(99404, 99404, ['>The semen falls back onto her tentacles, covering more of her.  @'])
     require(b"way!. @" in raw_lines[352090-1], "Unexpected L352090")
     replace_exact(352090, 352090, [raw_lines[352090-1].decode("cp932").rstrip("\n").replace("way!. @", "way!  @", 1)])
+    require(b"disintegrate ... \\" in raw_lines[286159-1], "Unexpected L286159")
+    replace_exact(286159, 286159, [">Running out of energy, Black Alice's body starts to disintegrate... \\ "])
 
     # 2c. Fix all 90 two-dot '..' ellipsis typos across '>' dialogue lines (exact 0-byte shift on every line!)
     require(b">Ahh.. inside... mov..ing... @" in raw_lines[69023-1], "Unexpected L69023")
@@ -769,6 +929,8 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         replace_exact(idx + 1, idx + 1, [ns])
         fixed_dots += 1
     require(fixed_dots == 90, f"Expected 90 '..' dialogue lines fixed, got {fixed_dots}")
+    require(b"organ,...@" in raw_lines[150227-1], "Unexpected L150227 after 2c")
+    replace_exact(150227, 150227, [">My semen is inside of her horrifying organ... @"])
 
     # 2d. Clean trailing extra periods (4/5-dot ellipses '....'/'.....' -> '...'), mid/end double
     #     spaces ('  ' -> ' '), stray spaces before punctuation (' !', ' ?', ' ,word', ' .'), and
@@ -791,6 +953,7 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         nb = dot45_re.sub("...", nb)
         nb = re.sub(r" {2,}", " ", nb)
         nb = re.sub(r" ([!?])", r"\1", nb)
+        nb = re.sub(r" , ", ", ", nb)
         nb = re.sub(r" ,(\S)", r", \1", nb)
         nb = re.sub(r" \.(?!\.)", ".", nb)
         nb = re.sub(r" {2,}", " ", nb)
@@ -805,6 +968,19 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
             raw_lines[idx] = final_s.encode("cp932") + b"\n"
             cleaned_dlg += 1
     require(cleaned_dlg >= 580, f"Expected >=580 dialogue cleanup lines, got {cleaned_dlg}")
+
+    # 2e. Upgrade *eng (L292851..292856, exact 0-byte shift) to call *mgq_eng_clean (fixes
+    #     "Luka  takes 29 damage!", "Luka 's body...", "Cupid  appears!", "Alma　Elma  takes..."
+    #     across all 190 dynamic battle/status/damage eng calls!)
+    require(b"*eng" in raw_lines[292851-1] and b"getparam $sub9" in raw_lines[292852-1], "Unexpected *eng at L292851")
+    replace_exact(292851, 292856, [
+        "*eng",
+        "getparam $sub9",
+        "gosub *mgq_eng_clean",
+        ";",
+        ";",
+        "return",
+    ])
 
     # 3. Battle menus (all 7 entries including *cmd_onedarib page 2, exact byte count -> 0 shift)
     battle_entries = [
@@ -1139,9 +1315,11 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         '\tlen %sub3,$sub2:if %sub3>0 mov $savetextget,$sub1+" (Lv "+$sub2+")":return',
         "\tmov $savetextget,$sub1:return",
         "*mgq_sc_battle",
-        "\tlen %sub3,$name:len %sub2,$sub2",
-        '\tif %sub3>0 && %sub2>0 mov $savetextget,"Battle: "+$name+" (Lv "+$sub2+")":return',
-        '\tif %sub3>0 mov $savetextget,"Battle: "+$name:return',
+        "\tmov $sub1,$name:len %sub3,$sub1",
+        '\tif %sub3>1 mid $195,$sub1,%sub3-1,1:if $195=" " mid $sub1,$sub1,0,%sub3-1',
+        "\tlen %sub3,$sub1:len %sub2,$sub2",
+        '\tif %sub3>0 && %sub2>0 mov $savetextget,"Battle: "+$sub1+" (Lv "+$sub2+")":return',
+        '\tif %sub3>0 mov $savetextget,"Battle: "+$sub1:return',
         '\tif %sub2>0 mov $savetextget,"Battle (Lv "+$sub2+")":return',
         '\tmov $savetextget,"Battle":return',
         "*mgq_sc_choice",
@@ -1149,6 +1327,41 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         '\tif %sub3=0 && %sub2>0 mov $savetextget,"Choice (Lv "+$sub2+")":return',
         '\tif %sub3=0 mov $savetextget,"Choice":return',
         '\tmid $sub1,$savetextget,0,8:if $sub1<>"Choice: " mov $savetextget,"Choice: "+$savetextget',
+        "\treturn",
+        "",
+        "; Clean dynamic battle text in *eng: collapse double spaces, fix \" 's\", replace fullwidth space",
+        "; Uses unused %194..%196 and $194..$195 so no caller scratch vars are clobbered",
+        "*mgq_eng_clean",
+        '\tmov $sel6,""',
+        "\tlen %194,$sub9",
+        "\tmov %195,0",
+        "*mgq_ec_loop",
+        "\tif %195>=%194 goto *mgq_ec_done",
+        "\tmid $194,$sub9,%195,1",
+        "\tlen %196,$194",
+        "\tif %196=0 goto *mgq_ec_wide",
+        '\tif $194=" " goto *mgq_ec_chksp',
+        "\tgoto *mgq_ec_emit",
+        "*mgq_ec_wide",
+        "\tmid $194,$sub9,%195,2",
+        '\tif $194="\u3000" mov $194," "',
+        "\tadd %195,1",
+        '\tif $194=" " goto *mgq_ec_chksp',
+        "*mgq_ec_emit",
+        "\tadd $sel6,$194",
+        "*mgq_ec_next",
+        "\tadd %195,1",
+        "\tgoto *mgq_ec_loop",
+        "*mgq_ec_chksp",
+        "\tif %195+1>=%194 goto *mgq_ec_next",
+        "\tmid $195,$sub9,%195+1,1",
+        '\tif $195=" " goto *mgq_ec_next',
+        "\tmid $195,$sub9,%195+1,2",
+        '\tif $195="\'s" || $195="\u3000" goto *mgq_ec_next',
+        "\tgoto *mgq_ec_emit",
+        "*mgq_ec_done",
+        "\tlen %sub1,$sel6:mov %sub2,%sub1+1",
+        '\tif %sub1/2<%sub2/2 add $sel6," "',
         "\treturn",
     ]
     raw_lines.extend(s.encode("cp932") + b"\n" for s in confirm_sub)
@@ -1182,6 +1395,10 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
     open(out_nsc, "wb").write(new_enc)
     print(f"[NSC] Patched {out_nsc} ({len(new_enc)}B; {len(raw_lines)} lines; L1..371050 cumulative 0-shift verified [excl. documented Request/menu blocks]; 0 JP lines remaining!)")
 
+
+
+def sha256_file(path: str) -> str:
+    return hashlib.sha256(open(path, 'rb').read()).hexdigest()
 
 
 def patch_envdata(game_dir: str) -> None:
