@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Monster Girl Quest! Complete Trilogy (RogueTranslations v1.1, Jan 2, 2014)
-Save-Anywhere, Bugfix, Full English Polish & Native XInput Controller Patcher (v4.1)
+Save-Anywhere, Bugfix, Full English Polish & Native XInput Controller Patcher (v5.1)
 
 Usage:
   python3 apply_patch.py "/path/to/もんむす・くえすと！終章"
@@ -525,11 +525,13 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
     require(orig_line_count == 376820, f"Unexpected line count: {orig_line_count}")
 
     def replace_exact(start_ln: int, end_ln: int, new_lines_str: list[str]) -> None:
+        """Replace 1-based inclusive [start_ln..end_ln] preserving exact line count AND exact byte count."""
         orig_bytes = b"".join(raw_lines[start_ln-1:end_ln])
         require(len(new_lines_str) == (end_ln - start_ln + 1), f"Line count mismatch at {start_ln}..{end_ln}")
         encoded = [s.encode("cp932") + b"\n" for s in new_lines_str]
-        diff = len(orig_bytes) - sum(len(x) for x in encoded)
-        require(diff >= 0, f"Block {start_ln}..{end_ln} grew by {-diff} bytes")
+        new_bytes = b"".join(encoded)
+        diff = len(orig_bytes) - len(new_bytes)
+        require(diff >= 0, f"Block {start_ln}..{end_ln} grew by {-diff} bytes ({len(new_bytes)} > {len(orig_bytes)})")
         if diff > 0:
             rem = diff
             comment_idxs = [idx for idx, ln in enumerate(encoded) if ln.startswith(b";")]
@@ -546,13 +548,18 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
                     encoded[-1] = last + b" \n"
                 else:
                     encoded[-1] = last + b";" + (b" " * (rem - 1)) + b"\n"
-        require(sum(len(x) for x in encoded) == len(orig_bytes), f"Exact-size invariant failed at {start_ln}..{end_ln}")
+        final_bytes = b"".join(encoded)
+        require(len(final_bytes) == len(orig_bytes), f"Exact-size invariant failed at {start_ln}..{end_ln}")
         raw_lines[start_ln-1:end_ln] = encoded
 
     def replace_line_keep_count(ln: int, new_str: str) -> None:
         raw_lines[ln-1] = new_str.encode("cp932") + b"\n"
 
-    # 1. Intro notice
+    # 0. Fix stray period typos (0-byte shift)
+    require(raw_lines[77-1].strip() == b'csel "Watch.",*sean0000x,"Skip",*sean0000x', "Unexpected L77")
+    replace_exact(77, 77, ['csel "Watch ",*sean0000x,"Skip",*sean0000x'])
+
+    # 1. Update intro translator notice (L105..116, exact byte count -> 0 shift)
     require(b"MESSAGE FROM TRANSLATOR:" in raw_lines[105-1], "Unexpected line 105")
     replace_exact(105, 116, [
         ">MESSAGE FROM TRANSLATOR / SAVE-ANYWHERE PATCH: @",
@@ -569,27 +576,52 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         ";",
     ])
 
-    # 2. 5 story map menus + L17000 stray quote
+    # 2. Story map menus (5 locations, exact byte count -> 0 shift)
     for map_lbl_ln in [7399, 10273, 14949, 19795, 25620]:
         s_ln = map_lbl_ln - 8
         require(raw_lines[s_ln-1].strip() == b"saveoff", f"Expected saveoff at L{s_ln}")
         bg_line = raw_lines[s_ln + 3].decode("cp932").rstrip("\n")
         require(bg_line.startswith('bg "bg\\map'), f"Expected map bg at L{s_ln+4}: {bg_line}")
-        replace_exact(s_ln, s_ln + 7, [";", "textoff", "csp -1", "mov %sinkoumode,0:skipoff:autoclick 0", bg_line, "savepoint", "", ""])
+        replace_exact(s_ln, s_ln + 7, [
+            ";",
+            "textoff",
+            "csp -1",
+            "mov %sinkoumode,0:skipoff:autoclick 0",
+            bg_line,
+            "savepoint",
+            "",
+            "",
+        ])
 
+    # 2b. Fix stray double-quote syntax bug on L17000 + stray period typos (exact byte count -> 0 shift)
     require(raw_lines[17000-1].strip() == b'name "Sara ""', "Unexpected line 17000")
     replace_exact(17000, 17000, ['name "Sara "'])
+    require(b"again..,!" in raw_lines[75709-1], "Unexpected L75709")
+    replace_exact(75709, 75709, ['>Coming... again...! \\'])
+    require(b"deprivation . @" in raw_lines[79708-1], "Unexpected L79708")
+    replace_exact(79708, 79708, [">If you won't retreat, then I shall force you into deprivation.  @"])
+    require(b"of her . @" in raw_lines[99404-1], "Unexpected L99404")
+    replace_exact(99404, 99404, ['>The semen falls back onto her tentacles, covering more of her.  @'])
+    require(b"way!. @" in raw_lines[352090-1], "Unexpected L352090")
+    replace_exact(352090, 352090, [raw_lines[352090-1].decode("cp932").rstrip("\n").replace("way!. @", "way!  @", 1)])
 
-    # 3. 7 battle menus + *cmd_onedari2 page preservation + defaultfont
-    for s_ln, e_ln in [
-        (293833, 293837), (293886, 293890), (293939, 293944), (293980, 293985),
-        (295820, 295825), (295894, 295899), (297832, 297837),
-    ]:
+    # 3. Battle menus (all 7 entries including *cmd_onedarib page 2, exact byte count -> 0 shift)
+    battle_entries = [
+        (293833, 293837),  # *cmd_main
+        (293886, 293890),  # *cmd_hanyo
+        (293939, 293944),  # *cmd_onedari
+        (293980, 293985),  # *cmd_onedarib (M1!)
+        (295820, 295825),  # *cmd_skill
+        (295894, 295899),  # *cmd_skill2
+        (297832, 297837),  # *cmd_skill_alice
+    ]
+    for s_ln, e_ln in battle_entries:
         require(raw_lines[s_ln-1].strip() == b"saveoff", f"Expected saveoff at L{s_ln}")
         require(raw_lines[e_ln-1].strip() == b"mov %sinkoumode,0 : skipoff : autoclick 0", f"Expected sinkoumode at L{e_ln}")
         mid_lines = [raw_lines[k-1].decode("cp932").rstrip("\n") for k in range(s_ln+1, e_ln)]
         replace_exact(s_ln, e_ln, ["savepoint"] + mid_lines + ["mov %sinkoumode,0:skipoff:autoclick 0"])
 
+    # 3b. M1: Preserve %onedari_page when returning from Save/Load/Hide in *cmd_onedari2 (L294024..294032, 0 shift)
     require(b"if %cmd1=3 mov %saveorload,0:gosub *saveload:goto *cmd_onedari" in raw_lines[294024-1], "Unexpected L294024")
     replace_exact(294024, 294032, [
         "if %cmd1=3 mov %saveorload,0:gosub *saveload:mov %cmd1,99",
@@ -603,10 +635,29 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         "if %cmd1>=27 && %cmd1<=28 goto *cmd_onedari",
     ])
 
+    # 3c. Set pure ASCII defaultfont "MS Gothic" (L304030, exact byte count -> 0 shift)
     require(b"defaultfont" in raw_lines[304030-1], "Unexpected line 304030")
     replace_exact(304030, 304030, ['\tdefaultfont "MS Gothic"'])
 
-    # 4. *saveload, *data_none, *data_make, *save_yesno, *menu
+    # 3d. Vertically center text inside dialogue box (window1.bmp 437..593 -> y=460) and
+    #     battle box (window2.bmp 436..534 -> y=441, keeping 3rd-line cursor <=532 inside border) with 0-byte shift!
+    for ln in (305516, 305530):
+        s = raw_lines[ln-1].decode("cp932").rstrip("\n")
+        require("50,445,35,4" in s and ",50,445,799,599" in s, f"Unexpected setwindow_01 at L{ln}")
+        replace_exact(ln, ln, [s.replace("50,445", "50,460")])
+    for ln in (305545, 305595):
+        s = raw_lines[ln-1].decode("cp932").rstrip("\n")
+        require("50,435,35,3" in s and ",50,435,799,599" in s, f"Unexpected setwindow_02 at L{ln}")
+        replace_exact(ln, ln, [s.replace("50,435", "50,441")])
+
+    # 3e. Replace Win32 yesnobox popups in *reset (L306021) and *game_end (L306035) with
+    #     Gamescope-native in-game *mgq_confirm overlays (0-byte shift!)
+    require(b'yesnobox %sub1,"Return to Title?' in raw_lines[306021-1], "Unexpected L306021")
+    replace_exact(306021, 306021, ["\tmov %192,3:gosub *mgq_confirm"])
+    require(b'yesnobox %sub1,"Quit Game?' in raw_lines[306035-1], "Unexpected L306035")
+    replace_exact(306035, 306035, ["\tmov %192,4:gosub *mgq_confirm"])
+
+    # 4a. M2: Live screenshot capture on direct *saveload entry using unused local flags %190/%191 (0 shift)
     require(b"mov %savetotal,100" in raw_lines[307577-1], "Unexpected line 307577")
     replace_exact(307577, 307581, [
         "\tmov %savetotal,100",
@@ -615,12 +666,16 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         ";",
         '\tlsp 501,":a;system\\system_bg.jpg",0,0:print 1',
     ])
+    require(b"if %bwait=202 wait 100 : screen_clear : return" in raw_lines[307622-1], "Unexpected line 307622")
     replace_exact(307622, 307625, [
         "\tif %bwait=202 mov %191,0:wait 100:screen_clear:return",
         "\tif %bwait= -1 mov %191,0:wait 100:screen_clear:return",
         "\tif %bwait=-10 mov %191,0:wait 100:screen_clear:return",
         "\tif %bwait=-11 mov %191,0:wait 100:screen_clear:return",
     ])
+
+    # 4b. Pure ASCII slot numbers in *data_none (L307662..307668, 0 shift)
+    require(b"itoa2 $sub1,%savedatanow" in raw_lines[307664-1], "Unexpected line 307664")
     replace_exact(307662, 307668, [
         '\tmov $sub2,""',
         '\tmov $savenum,":s/20,20,0,0,0;#FF0000"',
@@ -630,6 +685,9 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         '\tif %sub1==1 add $sub2,"0"',
         '\tadd $savenum,$sub2:add $savenum,$sub1:add $savenum," "',
     ])
+
+    # 4c. Bulletproof *data_make (L307691..307706, 0 shift)
+    require(b"split $%sub1" in raw_lines[307700-1], "Unexpected line 307700")
     replace_exact(307691, 307706, [
         '\tmov $sub2,""',
         '\tmov $savenum,":s/20,20,0,0,0;#FF0000"',
@@ -648,10 +706,27 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         '\tmov $savetime,":s/20,20,0,0,0;#FF0000"+$savemonth+"/"+$saveday+" "+$savehour+":"+$saveminute',
         '\tlen %sub1,$savetime:mov %sub2,%sub1+1:if %sub1/2<%sub2/2 add $savetime," "',
     ])
-    save_yesno_lines = [";"] * (307780 - 307758) + [
-        '\tlen %sub1,$savetextget:if %sub1=0 mov $savetextget,"Save"',
-        '\tinput $savetextget,"Enter save comment:",$savetextget,88,0,300,85,200,20',
-        "\tgetret %sub1:if %sub1<>0 return",
+
+    # 5. *save_yesno (L307753..307797, 0 shift) — Gamescope-native in-game Save Confirmation!
+    #    - Uses *mgq_confirm (%192=1) rendered inside the 800x600 framebuffer:
+    #        [ Save ] -> immediate save with auto-captured English dialogue comment (zero Win32 popups!)
+    #        [ Edit Comment ] -> opens optional Win32 Input dialog (with Hook 7 Cancel abort)
+    #        [ Cancel ] -> returns without touching slot
+    require(b'yesnobox %sub1,"Save Game?' in raw_lines[307753-1], "Unexpected line 307753")
+    require(b'mov $sub1,""' in raw_lines[307758-1], "Unexpected line 307758")
+    require(b"input $savetextget" in raw_lines[307781-1], "Unexpected line 307781")
+    require(b"savegame %savedatanow" in raw_lines[307790-1], "Unexpected line 307790")
+    require(b"itoa2 $saveminute" in raw_lines[307796-1], "Unexpected line 307796")
+    save_yesno_lines = [
+        "\tmov %192,1:gosub *mgq_confirm",
+        "\tif %sub1==0 return",
+        "",
+        "\tmid $savetextget,$savetextget,0,88",
+        "",
+    ] + [";"] * (307780 - 307758) + [
+        '\tlen %sub10,$savetextget:if %sub10=0 mov $savetextget,"Save"',
+        '\tif %sub1==2 input $savetextget,"Enter save comment:",$savetextget,88,0,300,85,200,20',
+        "\tif %sub1==2 getret %sub10:if %sub10<>0 return",
         "\tsavegame %savedatanow",
         "\tgetret %sub1",
         "\tif %sub1<>0 return",
@@ -668,7 +743,14 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         '\titoa $saveminute,%saveminute:len %sub1,$saveminute:if %sub1==1 mov $sub1,"0":add $sub1,$saveminute:mov $saveminute,$sub1',
         "",
     ]
-    replace_exact(307758, 307797, save_yesno_lines)
+    replace_exact(307753, 307797, save_yesno_lines)
+
+    # 5b. *load_yesno (L307822, 0 shift) — Gamescope-native in-game Load Confirmation!
+    require(b'yesnobox %sub1,"Load Game?' in raw_lines[307822-1], "Unexpected line 307822")
+    replace_exact(307822, 307822, ["\tmov %192,2:gosub *mgq_confirm"])
+
+    # 6. M2: Live screenshot capture on *menu entry using %190 (L308110..308117 & L308249..308252, 0 shift)
+    require(raw_lines[308110-1].strip() == b"saveoff", "Unexpected line 308110")
     replace_exact(308110, 308117, [
         "if %190=0 getscreenshot 120,90:mov %190,1",
         "dwavestop 5",
@@ -679,6 +761,7 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         'lsp 142,":c;system\\system_barx_u.jpg",0,0',
         'lsp 143,":c;system\\system_barx_d.jpg",0,560',
     ])
+    require(b"if %bwait=111 csp 502" in raw_lines[308249-1], "Unexpected line 308249")
     replace_exact(308249, 308252, [
         "if %bwait=111 mov %190,0:csp 502:screen_clear:screen_appear:print 1:hseanwave:return",
         "if %bwait= -1 mov %190,0:csp 502:screen_clear:screen_appear:print 1:hseanwave:return",
@@ -686,18 +769,24 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         "if %bwait=-11 mov %190,0:csp 502:screen_clear:screen_appear:print 1:hseanwave:return",
     ])
 
-    # 5. Monsterpedia translations + 2 stray quote fixes
+    # 7. Translate remaining 7 Monsterpedia names + fix 2 stray quote bugs (exact byte count -> 0 shift)
     for ln in [311432, 311433, 311434, 311435]:
         s = raw_lines[ln-1].decode("cp932").rstrip("\n")
+        require('"アリス"' in s, f"Expected アリス at L{ln}")
         replace_exact(ln, ln, [s.replace('"アリス"', '"Alice"', 1)])
     for ln in [312923, 313031]:
+        require(b'"\x83_\x81[\x83N\x83G\x83\x8b\x83t"' in raw_lines[ln-1], f"Expected ダークエルフ at L{ln}")
         replace_exact(ln, ln, ['mov $name,"Dark Elf"'])
+    require(b'Black and White Concerto ""' in raw_lines[325507-1], "Unexpected L325507")
     replace_exact(325507, 325507, ['mov $zukan_skill6,"Black and White Concerto "'])
+    require(b'Sonata ""' in raw_lines[325509-1], "Unexpected L325509")
     replace_exact(325509, 325509, ['mov $zukan_skill7,"Dissolving Sonata "'])
+    require("アリスフィーズ".encode("cp932") in raw_lines[338638-1], "Expected アリスフィーズ at L338638")
     replace_exact(338638, 338638, ['mov $name,"Alipheese"'])
 
-    # 6. Mod Library translations + L372755 syntax fix
-    for ln, txt in {
+    # 8. Translate all remaining 48 Japanese lines in Mod Library (*monster_labo, >= L371051, where %saveloadoff=1)
+    #    & fix the missing `mov $sel1,"` bug on L372755. Exact line count preserved.
+    mod_translations = {
         371051: 'if %ransu=1 mov $sel1,"Hyah! "',
         371052: 'if %ransu=2 mov $sel1,"Yah! "',
         371053: 'if %ransu=3 mov $sel1,"Haaah! "',
@@ -746,23 +835,74 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         373914: '\t$sel6/',
         373941: '\titoa $sel1,%damage:eng "Luka recovers "+$sel1+" HP!"',
         373942: '\t$sel6/',
-    }.items():
+    }
+    for ln, txt in mod_translations.items():
         replace_line_keep_count(ln, txt)
 
-    # Verify invariants
-    require(len(raw_lines) == orig_line_count, "Line count changed")
-    orig_off = new_off = 0
+    require(len(raw_lines) == orig_line_count, f"Line count changed before append: {len(raw_lines)} != {orig_line_count}")
+
+    # H1 STRICT LEGACY COMPATIBILITY INVARIANT (lines 1..371050):
+    orig_off = 0
+    new_off = 0
+    shifted_gosubs = []
     for idx in range(371050):
-        ol, nl = orig_raw_lines[idx], raw_lines[idx]
+        ol = orig_raw_lines[idx]
+        nl = raw_lines[idx]
         lno = idx + 1
         if orig_off != new_off and b"gosub" in ol.lower():
             if not (294024 <= lno <= 294026 or 307575 <= lno <= 307811 or 308108 <= lno <= 308255):
-                raise RuntimeError(f"Shifted playable gosub at L{lno}: {orig_off} -> {new_off}")
+                shifted_gosubs.append((lno, orig_off, new_off))
         orig_off += len(ol)
         new_off += len(nl)
-    require(orig_off == new_off, f"Playable script (L1..371050) shifted: {new_off} vs {orig_off}")
+    require(orig_off == new_off, f"Playable script (L1..371050) byte size shifted: {new_off} vs {orig_off}")
+    require(len(shifted_gosubs) == 0, f"Shifted gosub call sites detected: {shifted_gosubs[:10]}")
 
+    # 9. Append Gamescope-native in-game confirmation overlay (*mgq_confirm) AFTER L376820!
+    #    Appending at EOF causes ZERO byte-offset or line-number shifts anywhere in L1..376820!
+    #    Uses sprites 20..29 (drawn strictly above *title_menu 102..107, *menu 101..143, *saveload 201..501).
+    #    Input:  %192 = 1 (Save), 2 (Load), 3 (Return to Title), 4 (Quit Game)
+    #    Output: %sub1 = 0 (Cancel), 1 (Confirm/Save/Load/Yes), 2 (Edit Comment [Save only])
+    confirm_sub = [
+        "",
+        "*mgq_confirm",
+        "\tbtndef clear",
+        '\tlsp 29,":a;system\\window9.bmp",80,130',
+        '\tmov $sub2,"":itoa $sub1,%savedatanow:len %sub1,$sub1:if %sub1<=2 mov $sub2,"0"',
+        '\tif %sub1==1 add $sub2,"0"',
+        "\tadd $sub2,$sub1",
+        '\tif %192=1 mov $sub1,"Save? (Slot "+$sub2+")"',
+        '\tif %192=2 mov $sub1,"Load? (Slot "+$sub2+")"',
+        '\tif %192=3 mov $sub1,"Return: Title?"',
+        '\tif %192=4 mov $sub1,"Close Game? "',
+        '\tlsp 20,":s/24,24,1;#FFFFFF"+$sub1,172,158',
+        '\tif %192=1 exbtn_d "P21,0P23,0P25,0"',
+        '\tif %192>=2 exbtn_d "P21,0P25,0"',
+        '\tif %192=1 lsp 21,":s/24,24,1;#FFFFFF#FF4444Save  ",172,218',
+        '\tif %192=2 lsp 21,":s/24,24,1;#FFFFFF#FF4444Load  ",172,218',
+        '\tif %192>=3 lsp 21,":s/24,24,1;#FFFFFF#FF4444Yes ",172,218',
+        '\tlsp 22,":a/2,0,3;system\\select_window2.jpg",150,205:exbtn 22,901,"P21,1"',
+        '\tif %192=1 lsp 23,":s/24,24,1;#FFFFFF#FF4444Set Comment ",172,278',
+        '\tif %192=1 lsp 24,":a/2,0,3;system\\select_window2.jpg",150,265:exbtn 24,902,"P23,1"',
+        '\tif %192=1 lsp 25,":s/24,24,1;#FFFFFF#FF4444Cancel",172,338',
+        '\tif %192=1 lsp 26,":a/2,0,3;system\\select_window2.jpg",150,325:exbtn 26,903,"P25,1"',
+        '\tif %192=2 lsp 25,":s/24,24,1;#FFFFFF#FF4444Cancel",172,278',
+        '\tif %192>=3 lsp 25,":s/24,24,1;#FFFFFF#FF4444No  ",172,278',
+        '\tif %192>=2 lsp 26,":a/2,0,3;system\\select_window2.jpg",150,265:exbtn 26,903,"P25,1"',
+        "\tprint 1",
+        "*mgq_confirm_wait",
+        "\tbtnwait %sub2",
+        "\tif %sub2=0 || %sub2=-2 || %sub2=-3 || %sub2=-12 || %sub2=-13 goto *mgq_confirm_wait",
+        "\tbtndef clear:cspl 20,29:print 1",
+        "\tmov %sub1,0",
+        "\tif %sub2=901 mov %sub1,1",
+        "\tif %sub2=902 mov %sub1,2",
+        "\treturn",
+    ]
+    raw_lines.extend(s.encode("cp932") + b"\n" for s in confirm_sub)
+
+    # Verify ZERO remaining Japanese hiragana/katakana/kanji in executable code across ALL 376,820 lines!
     jp_re = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
+    leftover = []
     for idx, b in enumerate(raw_lines, 1):
         s = b.decode("cp932", "replace")
         if s.lstrip().startswith(";"):
@@ -776,11 +916,15 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
                 break
             chars.append(ch)
         code = "".join(chars)
-        require(not (jp_re.search(code) and "NSFont.dll/gaiji" not in code), f"Remaining JP text at L{idx}: {code.strip()}")
+        if jp_re.search(code) and "NSFont.dll/gaiji" not in code:
+            leftover.append((idx, code.strip()))
+    require(len(leftover) == 0, f"Remaining Japanese code lines: {leftover[:10]}")
 
-    new_enc = bytes(b ^ 0x84 for b in b"".join(raw_lines))
+    new_dec = b"".join(raw_lines)
+    new_enc = bytes(b ^ 0x84 for b in new_dec)
     open(out_nsc, "wb").write(new_enc)
-    print(f"[NSC] Patched {out_nsc} (SHA-256: {sha256_file(out_nsc)})")
+    print(f"[NSC] Patched {out_nsc} ({len(new_enc)}B; {len(raw_lines)} lines; L1..371050 cumulative 0-shift verified [excl. documented Request/menu blocks]; 0 JP lines remaining!)")
+
 
 
 def patch_envdata(game_dir: str) -> None:
@@ -810,7 +954,7 @@ def restore_backups(game_dir: str) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Apply MGQ Complete Trilogy Save-Anywhere + Bugfix + Controller Patch (v4.1)")
+    ap = argparse.ArgumentParser(description="Apply MGQ Complete Trilogy Save-Anywhere + Bugfix + Controller Patch (v5.1)")
     ap.add_argument("game_dir", help="Path to the MGQ Part 3 folder containing mon_que.exe and nscript.dat")
     ap.add_argument("--restore", action="store_true", help="Restore pre-patch backups and remove mgq_pad.dll")
     ap.add_argument("--no-controller", action="store_true", help="Skip installing mgq_pad.dll")

@@ -1,6 +1,6 @@
 CC := i686-w64-mingw32-gcc
 CFLAGS := -O2 -Wall -Wextra -fno-ident
-LDFLAGS := -shared -nostdlib -e _DllMain@12 -Wl,--kill-at -s -luser32 -lkernel32
+LDFLAGS := -shared -nostdlib -e _DllMain@12 -Wl,--kill-at -Wl,--no-insert-timestamp -s -luser32 -lkernel32
 
 .PHONY: all clean
 
