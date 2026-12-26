@@ -1,4 +1,4 @@
-# Monster Girl Quest! Complete Trilogy — Save Anywhere, Gamescope Save UI, Bugfix & Console-Native Controller Patch (v6.3)
+# Monster Girl Quest! Complete Trilogy — Save Anywhere, Options Overlay, Gamescope Save UI, Bugfix & Console-Native Controller Patch (v6.4)
 
 A deterministic, SHA-256-verified binary + script patcher, 18 English UI bitmap replacements, and a zero-CRT XInput controller DLL for **Monster Girl Quest! Final Chapter / Complete Trilogy** running RogueTranslations' **Complete Updated Patch v1.1** (Jan 2, 2014, word-wrap `mon_que.exe`).
 
@@ -47,8 +47,13 @@ Secondary Win32 `#32770` popups (`yesnobox` / `input`) get hidden behind the ful
   - **Dynamic battle text cleanup (`*eng` → `*mgq_eng_clean`):** Collapses double spaces, fixes `" 's"` → `"'s"`, and replaces fullwidth spaces across all 180+ dynamic `eng` battle/damage/status messages (e.g., `"Luka  takes 29 damage!"` → `"Luka takes 29 damage!"`, `"Luka 's body"` → `"Luka's body"`).
   - Fixes 4 original script syntax bugs (`L17000`, `L325507`, `L325509`, `L372755`), 7 stray period/punctuation typos, all 90 `..` two-dot ellipses, and **586** extra-period (`....`/`.....`), double-space, and stray-space-before-punctuation dialogue typos (0-byte shift across `L1..371,050`).
 
-### 5. Console-Native XInput Controller Support (`mgq_pad.dll` v3)
-- **Hook 6 (`0x461E82 -> 0x781720`):** Loads `mgq_pad.dll` (18 KB, zero-CRT, pinned for process lifetime, imports only `KERNEL32.dll` + `USER32.dll`) after `ShowWindow(hMainWnd)` and passes `hMainWnd` to `mgq_pad_init`.
+### 5. Graphics Scaler, Audio Controls, Rebindable Keys, In-Game Options Overlay & Console-Native XInput Controller (`mgq_pad.dll` v4)
+- **Hook 6 (`0x461E82 -> 0x781720`):** Loads `mgq_pad.dll` (62 KB, zero-CRT, pinned for process lifetime, imports only `KERNEL32.dll`, `USER32.dll`, `GDI32.dll`) after `ShowWindow(hMainWnd)` and passes `hMainWnd` to `mgq_pad_init`.
+- **In-Game Tabbed Options Overlay (`mgq_options.ini`):** Open anytime with **`F10`**, **`LB + RB`** on controller, or the **`Options (F10)`** button on MGQ's Configure screen (rendered directly onto the `800×600` canvas — zero Win32 popups, fully Gamescope/SteamOS-safe; supports Mouse, Keyboard, and XInput Gamepad):
+  - **Graphics:** Display Mode (`Windowed`, `Borderless`, `Windowed Fullscreen`, `Fullscreen`), Resolution (`800×600` through `2560×1440` + `Fit Screen`), Aspect Ratio (`Keep 4:3` with black bars / `Stretch`), Scaling Filter (`Smooth` HALFTONE / `Sharp` nearest-neighbor), Resizable Window (`WS_THICKFRAME | WS_MAXIMIZEBOX`), Always on Top, Screen Brightness (`-40%`..`+40%`), and FPS Counter. Implemented via zero-flicker GDI `BitBlt`/`StretchBlt` IAT hooks with pixel-accurate mouse and controller coordinate remapping.
+  - **Audio:** Live Master, Music (BGM), and Sound Effects (SE) volume sliders (`0%`–`100%`), Mute All Audio, and Mute When Unfocused via DirectSound COM vtable hooks (`IDirectSound::CreateSoundBuffer` / `IDirectSoundBuffer::SetVolume`) and `waveOutWrite` PCM scaling.
+  - **Controls:** Rebindable keyboard bindings (Advance/Confirm, Cancel/Menu, Fast Skip, Backlog/Scroll Up, Scroll Down, Auto-Read, Hide Text Window, Quick-Save, Quick-Load, Toggle Fullscreen, Options Menu) with in-overlay key capture and Reset Controls.
+  - **Gameplay / Controller:** Controller Layout (`Xbox A=OK/B=Back` or `Nintendo B=OK/A=Back`), Auto-Hide Mouse Cursor, Right-Stick Cursor Speed (`0.6x`–`2.0x`), Quick-Save Chord toggle (`LT+A`/`LT+B`), and Reset All Options.
 - **Direct NScripter button-table navigation:** Reads NScripter's live active button table (`spbtn`/`btn`/`exbtn`) and text-wait mode directly from memory with concurrency revalidation, stabilization gating, and 480px scrollbar hit-strip filtering.
 - **Auto-hiding mouse cursor:** Subclasses `WM_SETCURSOR` on the main game window so the Windows arrow cursor disappears cleanly during D-Pad / Left Stick navigation and reappears immediately when moving the Right Stick or a physical mouse.
 - **Reliable dialogue advancing + 1-chord Quick-Save/Load:** `A` / `X` / D-Pad Down cleanly click the safe dialogue-box center `(320, 515)` (works during `textbtnwait`, mid-typing fast-forward, click waits, and unhiding the text box); **`LT + A`** jumps straight to Save and **`LT + B` / `LT + X`** jumps straight to Load (guarded so Monsterpedia/Lab `RETURN` is never accidentally triggered).
@@ -99,8 +104,8 @@ make clean && make
 
 ---
 
-## Verified Output SHA-256 Checksums (v6.3)
+## Verified Output SHA-256 Checksums (v6.4)
 - `mon_que.exe`: `42b6891e3b940f9f3c758ef30a6e9c50d7fb66259550952336af1518fdd55e65`
 - `nscript.dat`: `7c0856b45343fec23d1eb5bd228ed423bb42d73c375b44c6f375be2dec3bbb92`
-- `mgq_pad.dll`: `3dbbee8acf65ed71ace66783abb348369e75f228fb3f70f4b5b9e644734ab000`
+- `mgq_pad.dll`: `48bb155083bc053d1b2a5d983aab5a581c4d7bb2b9b7d739a70af83931e7c4f6`
 - `system/saveload_dummy.jpg`: `2086b5057e1ed5ae14f6281a80d82fa9af83fcab2afe072b90b682875492e330`

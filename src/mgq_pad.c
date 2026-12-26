@@ -1,30 +1,107 @@
 /*
- * mgq_pad.c (v3) — True Console-Native XInput Controller Support for Monster Girl Quest!
+ * mgq_pad.c (v4) — Graphics Scaler, Audio Controls, Rebindable Keys,
+ *                  In-Game Tabbed Options Overlay & Console-Native XInput Controller
+ *                  for Monster Girl Quest! Complete Trilogy (NScripter 800x600).
  *
- * Loaded automatically by patched mon_que.exe after ShowWindow(hMainWnd) on the GUI thread.
- * Reads NScripter's live active button table (spbtn / btn / exbtn) and text-wait mode directly
- * from process memory so D-Pad AND Left Stick perform instant 2D directional focus-snapping
- * across EVERY menu, choice, battle command, skill list, town, world map, and save/load screen.
+ * Loaded automatically by patched mon_que.exe (Hook 6) after ShowWindow(hMainWnd).
+ * Zero CRT dependencies (imports KERNEL32, USER32, GDI32, WINMM only; loads XInput & DSound dynamically).
  *
- * v3 upgrades:
- *   - Reliable dialogue advance: clicks safe dialogue-box center (320, 515) on A / X / D-Pad Down
- *     (works during textbtnwait, mid-typing fast-forward, click waits, and unhiding text box) and
- *     holds keyboard taps for 32ms so Proton/Gamescope never drops 0ms presses.
- *   - Auto-hides the Windows mouse cursor during D-Pad / Left Stick / button navigation via a
- *     lightweight WM_SETCURSOR window subclass; restores cursor instantly on Right Stick or real
- *     physical mouse movement.
- *   - 1-chord Quick-Save / Quick-Load from dialogue: LT + A opens Save, LT + B / LT + X opens Load.
- *
- * Zero CRT dependencies (imports KERNEL32.dll and USER32.dll only).
+ * Features:
+ *   - Graphics: Windowed, Borderless, Windowed Fullscreen, Native Fullscreen,
+ *     Resolutions (800x600 through 2560x1440 + Fit Screen), Keep 4:3 / Stretch aspect,
+ *     Smooth (HALFTONE) / Sharp (nearest) scaling, Resizable Window (WS_THICKFRAME),
+ *     Always on Top, Screen Brightness (-40%..+40%), and FPS Counter.
+ *     Zero-flicker GDI IAT hook (BitBlt / StretchBlt) + pixel-accurate mouse remapping.
+ *   - Audio: Live Master, Music (BGM), and Sound Effects (SE) volume sliders, Mute All,
+ *     and Mute When Unfocused via DirectSound COM vtable hooks + waveOut PCM scaling.
+ *   - Controls: Rebindable keyboard bindings (Advance, Cancel/Menu, Fast Skip, Backlog Up/Down,
+ *     Auto-Read, Hide Text Box, Quick-Save, Quick-Load, Fullscreen Toggle, Options Menu)
+ *     plus Controller Layout (Xbox / Nintendo), Auto-Hide Cursor, Stick Speed, and Quick-Save Chord.
+ *   - In-game canvas-rendered Tabbed Options Overlay (zero Win32 popups — Gamescope safe!),
+ *     navigable by Mouse, Keyboard, and XInput Gamepad; open via F10, LB+RB, or Options button on Config.
+ *   - Persistent configuration stored in mgq_options.ini beside mon_que.exe.
  */
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <mmsystem.h>
 #include <stdint.h>
 
+/* =========================================================================
+ * Zero-CRT memory & string helpers
+ * ========================================================================= */
 static void zero_mem(void *p, size_t n) {
     unsigned char *b = (unsigned char *)p;
     while (n--) *b++ = 0;
+}
+
+static int str_len(const char *s) {
+    int n = 0;
+    while (s && s[n]) n++;
+    return n;
+}
+
+static char to_upper_ch(char c) {
+    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+}
+
+static BOOL str_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (to_upper_ch(*a) != to_upper_ch(*b)) return FALSE;
+        a++; b++;
+    }
+    return (*a == 0 && *b == 0);
+}
+
+static void str_copy(char *dst, int cap, const char *src) {
+    if (!dst || cap <= 0) return;
+    int i = 0;
+    if (src) {
+        while (src[i] && i < cap - 1) { dst[i] = src[i]; i++; }
+    }
+    dst[i] = 0;
+}
+
+static void str_cat(char *dst, int cap, const char *src) {
+    if (!dst || !src || cap <= 0) return;
+    int len = str_len(dst);
+    int i = 0;
+    while (src[i] && len + i < cap - 1) { dst[len + i] = src[i]; i++; }
+    dst[len + i] = 0;
+}
+
+static void int_to_str(int val, char *buf, int cap) {
+    char tmp[16];
+    int n = 0, neg = 0;
+    unsigned int u;
+    if (val < 0) { neg = 1; u = (unsigned int)(-val); }
+    else { u = (unsigned int)val; }
+    if (u == 0) tmp[n++] = '0';
+    else { while (u > 0 && n < 14) { tmp[n++] = (char)('0' + (u % 10)); u /= 10; } }
+    int pos = 0;
+    if (neg && pos < cap - 1) buf[pos++] = '-';
+    while (n > 0 && pos < cap - 1) buf[pos++] = tmp[--n];
+    buf[pos] = 0;
+}
+
+static int str_to_int(const char *s) {
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    else if (*s == '+') s++;
+    int v = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (*s - '0');
+        s++;
+    }
+    return neg ? -v : v;
+}
+
+static int clamp_i(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
 }
 
 static float fsqrt32(float x) {
@@ -36,7 +113,12 @@ static float fsqrt32(float x) {
 
 static int iabs32(int v) { return v < 0 ? -v : v; }
 
-/* NScripter (mon_que.exe, fixed image base 0x400000) live button table addresses */
+/* =========================================================================
+ * NScripter (mon_que.exe, base 0x400000) memory & IAT addresses
+ * ========================================================================= */
+#define GAME_W 800
+#define GAME_H 600
+
 #define NS_BTN_COUNT_PTR  ((const volatile int *)0x0055F638)
 #define NS_BTN_ID_ARR     ((const volatile int *)0x0062C538)
 #define NS_BTN_X1_ARR     ((const volatile int *)0x0055E638)
@@ -47,12 +129,1730 @@ static int iabs32(int v) { return v < 0 ? -v : v; }
 #define NS_BTN_H_ARR      ((const volatile int *)0x0055EE38)
 #define NS_IN_TEXTWAIT    ((const volatile int *)0x00631ED0)
 
-#define MAX_NAV_BTNS 128
+#define IAT_BITBLT        ((void **)0x00478060)
+#define IAT_STRETCHBLT    ((void **)0x00478074)
+#define IAT_GETCURSORPOS  ((void **)0x00478380)
+#define IAT_GETASYNCKEY   ((void **)0x004782C8)
+#define IAT_WAVEOUTWRITE  ((void **)0x004783C4)
 
-/* Safe point inside main dialogue text box, far away from mini-buttons (x=544..769, y=419..437) */
+#define MAX_NAV_BTNS 128
 #define SAFE_DIALOGUE_X 320
 #define SAFE_DIALOGUE_Y 515
 
+/* Custom GUI-thread messages posted by worker thread */
+#define WM_MGQ_APPLY_DISPLAY (WM_APP + 41)
+#define WM_MGQ_TOGGLE_MENU   (WM_APP + 42)
+#define WM_MGQ_TOGGLE_FS     (WM_APP + 43)
+#define WM_MGQ_PAD_MENU      (WM_APP + 44)
+#define WM_MGQ_REDRAW        (WM_APP + 45)
+#define WM_MGQ_APPLY_AUDIO   (WM_APP + 46)
+
+/* Pad menu action codes for WM_MGQ_PAD_MENU */
+#define PM_UP      1
+#define PM_DOWN    2
+#define PM_LEFT    3
+#define PM_RIGHT   4
+#define PM_OK      5
+#define PM_CANCEL  6
+#define PM_PREVTAB 7
+#define PM_NEXTTAB 8
+
+/* =========================================================================
+ * Options & Keybinding Definitions
+ * ========================================================================= */
+enum {
+    ACT_ADVANCE = 0,
+    ACT_CANCEL,
+    ACT_SKIP,
+    ACT_BACKLOG_UP,
+    ACT_SCROLL_DN,
+    ACT_AUTO,
+    ACT_HIDE_BOX,
+    ACT_QSAVE,
+    ACT_QLOAD,
+    ACT_FULLSCREEN,
+    ACT_OPTIONS,
+    ACT_COUNT
+};
+
+static const char *const ACTION_NAMES[ACT_COUNT] = {
+    "Advance / Confirm",
+    "Cancel / Menu",
+    "Fast Skip (Hold)",
+    "Backlog / Scroll Up",
+    "Scroll Down",
+    "Auto-Read Toggle",
+    "Hide Text Window",
+    "Quick-Save",
+    "Quick-Load",
+    "Toggle Fullscreen",
+    "Options Menu"
+};
+
+static const char *const ACTION_INI_KEYS[ACT_COUNT] = {
+    "ADVANCE", "CANCEL", "SKIP", "BACKLOG_UP", "SCROLL_DN",
+    "AUTO", "HIDE_BOX", "QSAVE", "QLOAD", "FULLSCREEN", "OPTIONS"
+};
+
+static const WORD DEFAULT_KEYS[ACT_COUNT] = {
+    VK_RETURN,  /* Advance / Confirm */
+    VK_ESCAPE,  /* Cancel / Menu */
+    VK_CONTROL, /* Fast Skip (Hold) */
+    VK_PRIOR,   /* Backlog / Scroll Up */
+    VK_NEXT,    /* Scroll Down */
+    'A',        /* Auto-Read Toggle */
+    'H',        /* Hide Text Window */
+    VK_F5,      /* Quick-Save */
+    VK_F9,      /* Quick-Load */
+    VK_F11,     /* Toggle Fullscreen */
+    VK_F10      /* Options Menu */
+};
+
+typedef struct {
+    const char *label;
+    int w, h;
+} ResEntry;
+
+static const ResEntry RESOLUTIONS[] = {
+    { "800x600 (1x)",      800,  600 },
+    { "1024x768 (4:3)",   1024,  768 },
+    { "1200x900 (1.5x)",  1200,  900 },
+    { "1280x720 (16:9)",  1280,  720 },
+    { "1280x960 (4:3)",   1280,  960 },
+    { "1440x1080 (4:3)",  1440, 1080 },
+    { "1600x900 (16:9)",  1600,  900 },
+    { "1600x1200 (2x)",   1600, 1200 },
+    { "1920x1080 (16:9)", 1920, 1080 },
+    { "1920x1440 (4:3)",  1920, 1440 },
+    { "2560x1440 (16:9)", 2560, 1440 },
+    { "Fit Screen",          0,    0 }
+};
+#define NUM_RESOLUTIONS ((int)(sizeof(RESOLUTIONS) / sizeof(RESOLUTIONS[0])))
+
+static const char *const DISPLAY_MODES[] = {
+    "Windowed", "Borderless", "Windowed Fullscreen", "Fullscreen"
+};
+#define NUM_DISPLAY_MODES 4
+
+static const char *const ASPECT_MODES[] = { "Keep 4:3", "Stretch" };
+static const char *const SCALE_FILTERS[] = { "Smooth", "Sharp" };
+static const char *const PAD_LAYOUTS[] = { "Xbox (A=OK / B=Back)", "Nintendo (B=OK / A=Back)" };
+static const char *const STICK_SPEEDS[] = { "Slow (0.6x)", "Normal (1.0x)", "Fast (1.5x)", "Very Fast (2.0x)" };
+static const float STICK_SPEED_MULT[] = { 0.6f, 1.0f, 1.5f, 2.0f };
+
+typedef struct {
+    /* Graphics */
+    int display_mode;     /* 0=Windowed, 1=Borderless, 2=Windowed Fullscreen, 3=Fullscreen */
+    int resolution;       /* index in RESOLUTIONS */
+    int aspect_mode;      /* 0=Keep 4:3, 1=Stretch */
+    int scale_filter;     /* 0=Smooth, 1=Sharp */
+    int resizable_window; /* 0/1 */
+    int always_on_top;    /* 0/1 */
+    int brightness;       /* -40..+40 step 10 */
+    int show_fps;         /* 0/1 */
+    /* Audio */
+    int master_vol;       /* 0..100 step 5 */
+    int bgm_vol;          /* 0..100 step 5 */
+    int se_vol;           /* 0..100 step 5 */
+    int mute_all;         /* 0/1 */
+    int mute_unfocused;   /* 0/1 */
+    /* Controls */
+    WORD keys[ACT_COUNT];
+    /* Gameplay / Controller */
+    int pad_layout;       /* 0=Xbox, 1=Nintendo */
+    int auto_hide_cursor; /* 0/1 */
+    int stick_speed;      /* 0..3 */
+    int qsave_chord;      /* 0/1 */
+} MgqOptions;
+
+static MgqOptions g_opt;
+static char g_ini_path[MAX_PATH];
+
+/* Key name lookup for display & INI serialization */
+typedef struct { WORD vk; const char *name; } KeyNameEntry;
+static const KeyNameEntry SPECIAL_KEYS[] = {
+    { VK_BACK, "Backspace" }, { VK_TAB, "Tab" }, { VK_RETURN, "Enter" },
+    { VK_SHIFT, "Shift" }, { VK_CONTROL, "Ctrl" }, { VK_ESCAPE, "Esc" },
+    { VK_SPACE, "Space" }, { VK_PRIOR, "PgUp" }, { VK_NEXT, "PgDn" },
+    { VK_END, "End" }, { VK_HOME, "Home" }, { VK_LEFT, "Left" },
+    { VK_UP, "Up" }, { VK_RIGHT, "Right" }, { VK_DOWN, "Down" },
+    { VK_INSERT, "Ins" }, { VK_DELETE, "Del" },
+    { VK_NUMPAD0, "Num0" }, { VK_NUMPAD1, "Num1" }, { VK_NUMPAD2, "Num2" },
+    { VK_NUMPAD3, "Num3" }, { VK_NUMPAD4, "Num4" }, { VK_NUMPAD5, "Num5" },
+    { VK_NUMPAD6, "Num6" }, { VK_NUMPAD7, "Num7" }, { VK_NUMPAD8, "Num8" },
+    { VK_NUMPAD9, "Num9" }, { VK_MULTIPLY, "Num*" }, { VK_ADD, "Num+" },
+    { VK_SUBTRACT, "Num-" }, { VK_DECIMAL, "Num." }, { VK_DIVIDE, "Num/" },
+    { VK_F1, "F1" }, { VK_F2, "F2" }, { VK_F3, "F3" }, { VK_F4, "F4" },
+    { VK_F5, "F5" }, { VK_F6, "F6" }, { VK_F7, "F7" }, { VK_F8, "F8" },
+    { VK_F9, "F9" }, { VK_F10, "F10" }, { VK_F11, "F11" },
+    { 0xBA, ";" }, { 0xBB, "=" }, { 0xBC, "," }, { 0xBD, "-" },
+    { 0xBE, "." }, { 0xBF, "/" }, { 0xC0, "`" },
+    { 0xDB, "[" }, { 0xDC, "\\" }, { 0xDD, "]" }, { 0xDE, "'" }
+};
+#define NUM_SPECIAL_KEYS ((int)(sizeof(SPECIAL_KEYS) / sizeof(SPECIAL_KEYS[0])))
+
+static BOOL is_bindable_vk(WORD vk) {
+    if (vk >= '0' && vk <= '9') return TRUE;
+    if (vk >= 'A' && vk <= 'Z') return TRUE;
+    for (int i = 0; i < NUM_SPECIAL_KEYS; i++) {
+        if (SPECIAL_KEYS[i].vk == vk) return TRUE;
+    }
+    return FALSE;
+}
+
+static void vk_to_name(WORD vk, char *buf, int cap) {
+    if (vk >= '0' && vk <= '9') { buf[0] = (char)vk; buf[1] = 0; return; }
+    if (vk >= 'A' && vk <= 'Z') { buf[0] = (char)vk; buf[1] = 0; return; }
+    for (int i = 0; i < NUM_SPECIAL_KEYS; i++) {
+        if (SPECIAL_KEYS[i].vk == vk) { str_copy(buf, cap, SPECIAL_KEYS[i].name); return; }
+    }
+    str_copy(buf, cap, "None");
+}
+
+static WORD name_to_vk(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (!s[1]) {
+        char c = to_upper_ch(s[0]);
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')) return (WORD)c;
+    }
+    for (int i = 0; i < NUM_SPECIAL_KEYS; i++) {
+        if (str_eq_ci(s, SPECIAL_KEYS[i].name)) return SPECIAL_KEYS[i].vk;
+    }
+    return 0;
+}
+
+static void options_reset_controls(void) {
+    for (int i = 0; i < ACT_COUNT; i++) g_opt.keys[i] = DEFAULT_KEYS[i];
+}
+
+static void options_reset_defaults(void) {
+    g_opt.display_mode     = 0;
+    g_opt.resolution       = 0;
+    g_opt.aspect_mode      = 0;
+    g_opt.scale_filter     = 0;
+    g_opt.resizable_window = 1;
+    g_opt.always_on_top    = 0;
+    g_opt.brightness       = 0;
+    g_opt.show_fps         = 0;
+    g_opt.master_vol       = 100;
+    g_opt.bgm_vol          = 100;
+    g_opt.se_vol           = 100;
+    g_opt.mute_all         = 0;
+    g_opt.mute_unfocused   = 0;
+    g_opt.pad_layout       = 0;
+    g_opt.auto_hide_cursor = 1;
+    g_opt.stick_speed      = 1;
+    g_opt.qsave_chord      = 1;
+    options_reset_controls();
+}
+
+static void build_ini_path(void) {
+    DWORD n = GetModuleFileNameA(NULL, g_ini_path, MAX_PATH - 20);
+    if (n == 0) { str_copy(g_ini_path, MAX_PATH, "mgq_options.ini"); return; }
+    int last_sep = -1;
+    for (int i = 0; g_ini_path[i]; i++) {
+        if (g_ini_path[i] == '\\' || g_ini_path[i] == '/') last_sep = i;
+    }
+    if (last_sep >= 0) g_ini_path[last_sep + 1] = 0;
+    else g_ini_path[0] = 0;
+    str_cat(g_ini_path, MAX_PATH, "mgq_options.ini");
+}
+
+static void options_save(void) {
+    if (!g_ini_path[0]) build_ini_path();
+    static char out[4096];
+    out[0] = 0;
+    char nb[32];
+
+    str_cat(out, sizeof(out), "# Monster Girl Quest! Patch Options\r\n\r\n[Graphics]\r\n");
+    #define EMIT_INT(k, v) do { str_cat(out, sizeof(out), k "="); int_to_str((v), nb, sizeof(nb)); str_cat(out, sizeof(out), nb); str_cat(out, sizeof(out), "\r\n"); } while (0)
+    EMIT_INT("display_mode",     g_opt.display_mode);
+    EMIT_INT("resolution",       g_opt.resolution);
+    EMIT_INT("aspect_mode",      g_opt.aspect_mode);
+    EMIT_INT("scale_filter",     g_opt.scale_filter);
+    EMIT_INT("resizable_window", g_opt.resizable_window);
+    EMIT_INT("always_on_top",    g_opt.always_on_top);
+    EMIT_INT("brightness",       g_opt.brightness);
+    EMIT_INT("show_fps",         g_opt.show_fps);
+
+    str_cat(out, sizeof(out), "\r\n[Audio]\r\n");
+    EMIT_INT("master_vol",       g_opt.master_vol);
+    EMIT_INT("bgm_vol",          g_opt.bgm_vol);
+    EMIT_INT("se_vol",           g_opt.se_vol);
+    EMIT_INT("mute_all",         g_opt.mute_all);
+    EMIT_INT("mute_unfocused",   g_opt.mute_unfocused);
+
+    str_cat(out, sizeof(out), "\r\n[Gameplay]\r\n");
+    EMIT_INT("pad_layout",       g_opt.pad_layout);
+    EMIT_INT("auto_hide_cursor", g_opt.auto_hide_cursor);
+    EMIT_INT("stick_speed",      g_opt.stick_speed);
+    EMIT_INT("qsave_chord",      g_opt.qsave_chord);
+    #undef EMIT_INT
+
+    str_cat(out, sizeof(out), "\r\n[Controls]\r\n");
+    for (int i = 0; i < ACT_COUNT; i++) {
+        str_cat(out, sizeof(out), ACTION_INI_KEYS[i]);
+        str_cat(out, sizeof(out), "=");
+        vk_to_name(g_opt.keys[i], nb, sizeof(nb));
+        str_cat(out, sizeof(out), nb);
+        str_cat(out, sizeof(out), "\r\n");
+    }
+
+    HANDLE hf = CreateFileA(g_ini_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(hf, out, (DWORD)str_len(out), &wr, NULL);
+        CloseHandle(hf);
+    }
+}
+
+static void options_load(void) {
+    options_reset_defaults();
+    if (!g_ini_path[0]) build_ini_path();
+    HANDLE hf = CreateFileA(g_ini_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    static char buf[4096];
+    DWORD rd = 0;
+    BOOL ok = ReadFile(hf, buf, sizeof(buf) - 1, &rd, NULL);
+    CloseHandle(hf);
+    if (!ok || rd == 0) return;
+    buf[rd] = 0;
+
+    char section[32];
+    section[0] = 0;
+    char *p = buf;
+    while (*p) {
+        char *line = p;
+        while (*p && *p != '\r' && *p != '\n') p++;
+        if (*p) { *p = 0; p++; while (*p == '\r' || *p == '\n') p++; }
+        while (*line == ' ' || *line == '\t') line++;
+        if (!*line || *line == '#' || *line == ';') continue;
+        if (*line == '[') {
+            char *end = line + 1;
+            while (*end && *end != ']') end++;
+            *end = 0;
+            str_copy(section, sizeof(section), line + 1);
+            continue;
+        }
+        char *eq = line;
+        while (*eq && *eq != '=') eq++;
+        if (!*eq) continue;
+        *eq = 0;
+        char *k = line;
+        char *v = eq + 1;
+        /* trim trailing spaces on k and leading/trailing spaces on v */
+        int kl = str_len(k);
+        while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t')) k[--kl] = 0;
+        while (*v == ' ' || *v == '\t') v++;
+        int vl = str_len(v);
+        while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) v[--vl] = 0;
+
+        if (str_eq_ci(section, "Controls")) {
+            for (int i = 0; i < ACT_COUNT; i++) {
+                if (str_eq_ci(k, ACTION_INI_KEYS[i])) {
+                    WORD vk = name_to_vk(v);
+                    if (vk && is_bindable_vk(vk)) g_opt.keys[i] = vk;
+                    break;
+                }
+            }
+        } else {
+            int iv = str_to_int(v);
+            if      (str_eq_ci(k, "display_mode"))     g_opt.display_mode     = clamp_i(iv, 0, NUM_DISPLAY_MODES - 1);
+            else if (str_eq_ci(k, "resolution"))       g_opt.resolution       = clamp_i(iv, 0, NUM_RESOLUTIONS - 1);
+            else if (str_eq_ci(k, "aspect_mode"))      g_opt.aspect_mode      = clamp_i(iv, 0, 1);
+            else if (str_eq_ci(k, "scale_filter"))     g_opt.scale_filter     = clamp_i(iv, 0, 1);
+            else if (str_eq_ci(k, "resizable_window")) g_opt.resizable_window = iv ? 1 : 0;
+            else if (str_eq_ci(k, "always_on_top"))    g_opt.always_on_top    = iv ? 1 : 0;
+            else if (str_eq_ci(k, "brightness"))       g_opt.brightness       = clamp_i((iv / 10) * 10, -40, 40);
+            else if (str_eq_ci(k, "show_fps"))         g_opt.show_fps         = iv ? 1 : 0;
+            else if (str_eq_ci(k, "master_vol"))       g_opt.master_vol       = clamp_i((iv / 5) * 5, 0, 100);
+            else if (str_eq_ci(k, "bgm_vol"))          g_opt.bgm_vol          = clamp_i((iv / 5) * 5, 0, 100);
+            else if (str_eq_ci(k, "se_vol"))           g_opt.se_vol           = clamp_i((iv / 5) * 5, 0, 100);
+            else if (str_eq_ci(k, "mute_all"))         g_opt.mute_all         = iv ? 1 : 0;
+            else if (str_eq_ci(k, "mute_unfocused"))   g_opt.mute_unfocused   = iv ? 1 : 0;
+            else if (str_eq_ci(k, "pad_layout"))       g_opt.pad_layout       = clamp_i(iv, 0, 1);
+            else if (str_eq_ci(k, "auto_hide_cursor")) g_opt.auto_hide_cursor = iv ? 1 : 0;
+            else if (str_eq_ci(k, "stick_speed"))      g_opt.stick_speed      = clamp_i(iv, 0, 3);
+            else if (str_eq_ci(k, "qsave_chord"))      g_opt.qsave_chord      = iv ? 1 : 0;
+        }
+    }
+}
+
+/* =========================================================================
+ * Audio Scaling (DirectSound COM vtable hooks + waveOut PCM scaling)
+ * ========================================================================= */
+/* Perceptual millibel table: round(2000 * log10(pct / 100.0)) for pct 0..100 */
+static const short PCT_TO_MB[101] = {
+    -10000, -4000, -3398, -3046, -2796, -2602, -2444, -2310, -2194, -2092,
+     -2000, -1917, -1842, -1772, -1708, -1648, -1592, -1539, -1489, -1442,
+     -1398, -1356, -1315, -1277, -1240, -1204, -1170, -1137, -1106, -1075,
+     -1046, -1017,  -990,  -963,  -937,  -912,  -887,  -864,  -840,  -818,
+      -796,  -774,  -754,  -733,  -713,  -694,  -674,  -656,  -638,  -620,
+      -602,  -585,  -568,  -551,  -535,  -519,  -504,  -488,  -473,  -458,
+      -444,  -429,  -415,  -401,  -388,  -374,  -361,  -348,  -335,  -322,
+      -310,  -297,  -285,  -273,  -262,  -250,  -238,  -227,  -216,  -205,
+      -194,  -183,  -172,  -162,  -151,  -141,  -131,  -121,  -111,  -101,
+       -92,   -82,   -72,   -63,   -54,   -45,   -35,   -26,   -17,    -9,
+         0
+};
+
+#define MAX_DS_BUFS 64
+typedef struct {
+    void *buf;
+    int   is_bgm;
+    LONG  raw_vol;
+} DsBufEntry;
+
+static CRITICAL_SECTION g_audio_cs;
+static DsBufEntry g_ds_bufs[MAX_DS_BUFS];
+static volatile LONG g_unfocused_muted = 0;
+
+typedef HRESULT (WINAPI *PFN_DSCreate)(const void *guid, void **ppDS, void *outer);
+typedef HRESULT (WINAPI *PFN_DSSetCoop)(void *self, HWND hwnd, DWORD level);
+typedef HRESULT (WINAPI *PFN_DSCreateBuf)(void *self, const void *desc, void **ppBuf, void *outer);
+typedef ULONG   (WINAPI *PFN_COMRelease)(void *self);
+typedef HRESULT (WINAPI *PFN_DSBufPlay)(void *self, DWORD r1, DWORD prio, DWORD flags);
+typedef HRESULT (WINAPI *PFN_DSBufSetVol)(void *self, LONG vol);
+
+static PFN_DSCreateBuf g_orig_ds_create_buf = NULL;
+static PFN_COMRelease  g_orig_dsb_release   = NULL;
+static PFN_DSBufPlay   g_orig_dsb_play      = NULL;
+static PFN_DSBufSetVol g_orig_dsb_setvol    = NULL;
+
+static BOOL addr_in_module(void *addr, const char *mod_name) {
+    HMODULE hm = GetModuleHandleA(mod_name);
+    if (!hm) return FALSE;
+    const unsigned char *base = (const unsigned char *)hm;
+    if (base[0] != 'M' || base[1] != 'Z') return FALSE;
+    DWORD pe_off = *(const DWORD *)(base + 0x3C);
+    DWORD img_sz = *(const DWORD *)(base + pe_off + 0x50);
+    uintptr_t a = (uintptr_t)addr;
+    uintptr_t b = (uintptr_t)base;
+    return (a >= b && a < b + img_sz);
+}
+
+static int effective_audio_pct(int is_bgm) {
+    if (g_opt.mute_all || InterlockedCompareExchange(&g_unfocused_muted, 0, 0) != 0) return 0;
+    int ch = is_bgm ? g_opt.bgm_vol : g_opt.se_vol;
+    return clamp_i((g_opt.master_vol * ch + 50) / 100, 0, 100);
+}
+
+static LONG compute_ds_vol(LONG raw_vol, int is_bgm) {
+    int pct = effective_audio_pct(is_bgm);
+    if (pct <= 0) return -10000;
+    LONG v = raw_vol + (LONG)PCT_TO_MB[pct];
+    if (v < -10000) v = -10000;
+    if (v > 0) v = 0;
+    return v;
+}
+
+static void ds_track_buf(void *buf, int is_bgm) {
+    if (!buf) return;
+    EnterCriticalSection(&g_audio_cs);
+    int free_i = -1;
+    for (int i = 0; i < MAX_DS_BUFS; i++) {
+        if (g_ds_bufs[i].buf == buf) {
+            if (is_bgm) g_ds_bufs[i].is_bgm = 1;
+            LeaveCriticalSection(&g_audio_cs);
+            return;
+        }
+        if (!g_ds_bufs[i].buf && free_i < 0) free_i = i;
+    }
+    if (free_i >= 0) {
+        g_ds_bufs[free_i].buf = buf;
+        g_ds_bufs[free_i].is_bgm = is_bgm;
+        g_ds_bufs[free_i].raw_vol = 0;
+    }
+    LeaveCriticalSection(&g_audio_cs);
+}
+
+static void audio_apply_live(void) {
+    if (!g_orig_dsb_setvol) return;
+    void *ptrs[MAX_DS_BUFS];
+    LONG vols[MAX_DS_BUFS];
+    int count = 0;
+    EnterCriticalSection(&g_audio_cs);
+    for (int i = 0; i < MAX_DS_BUFS; i++) {
+        if (g_ds_bufs[i].buf) {
+            ptrs[count] = g_ds_bufs[i].buf;
+            vols[count] = compute_ds_vol(g_ds_bufs[i].raw_vol, g_ds_bufs[i].is_bgm);
+            count++;
+        }
+    }
+    LeaveCriticalSection(&g_audio_cs);
+    for (int i = 0; i < count; i++) {
+        g_orig_dsb_setvol(ptrs[i], vols[i]);
+    }
+}
+
+static HRESULT WINAPI hook_ds_create_buf(void *self, const void *desc, void **ppBuf, void *outer) {
+    void *ret_addr = __builtin_return_address(0);
+    HRESULT hr = g_orig_ds_create_buf(self, desc, ppBuf, outer);
+    if (hr == S_OK && ppBuf && *ppBuf) {
+        /* Skip primary buffers (dwFlags bit 0 = DSBCAPS_PRIMARYBUFFER) */
+        DWORD flags = desc ? ((const DWORD *)desc)[1] : 0;
+        if ((flags & 1u) == 0) {
+            int is_bgm = addr_in_module(ret_addr, "nsogg2.dll") ? 1 : 0;
+            ds_track_buf(*ppBuf, is_bgm);
+            if (g_orig_dsb_setvol) {
+                g_orig_dsb_setvol(*ppBuf, compute_ds_vol(0, is_bgm));
+            }
+        }
+    }
+    return hr;
+}
+
+static ULONG WINAPI hook_dsb_release(void *self) {
+    ULONG rc = g_orig_dsb_release(self);
+    if (rc == 0) {
+        EnterCriticalSection(&g_audio_cs);
+        for (int i = 0; i < MAX_DS_BUFS; i++) {
+            if (g_ds_bufs[i].buf == self) { g_ds_bufs[i].buf = NULL; break; }
+        }
+        LeaveCriticalSection(&g_audio_cs);
+    }
+    return rc;
+}
+
+static HRESULT WINAPI hook_dsb_play(void *self, DWORD r1, DWORD prio, DWORD flags) {
+    int is_bgm = (flags & 1u) ? 1 : 0; /* DSBPLAY_LOOPING */
+    LONG raw_v = 0;
+    EnterCriticalSection(&g_audio_cs);
+    for (int i = 0; i < MAX_DS_BUFS; i++) {
+        if (g_ds_bufs[i].buf == self) {
+            if (is_bgm) g_ds_bufs[i].is_bgm = 1;
+            else is_bgm = g_ds_bufs[i].is_bgm;
+            raw_v = g_ds_bufs[i].raw_vol;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_audio_cs);
+    if (g_orig_dsb_setvol) {
+        g_orig_dsb_setvol(self, compute_ds_vol(raw_v, is_bgm));
+    }
+    return g_orig_dsb_play(self, r1, prio, flags);
+}
+
+static HRESULT WINAPI hook_dsb_setvol(void *self, LONG vol) {
+    int is_bgm = 0;
+    EnterCriticalSection(&g_audio_cs);
+    for (int i = 0; i < MAX_DS_BUFS; i++) {
+        if (g_ds_bufs[i].buf == self) {
+            g_ds_bufs[i].raw_vol = vol;
+            is_bgm = g_ds_bufs[i].is_bgm;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_audio_cs);
+    return g_orig_dsb_setvol(self, compute_ds_vol(vol, is_bgm));
+}
+
+static BOOL patch_ptr(void **slot, void *new_fn, void **orig_out) {
+    if (!slot || !new_fn) return FALSE;
+    DWORD old_prot = 0;
+    if (!VirtualProtect(slot, sizeof(void *), PAGE_EXECUTE_READWRITE, &old_prot)) return FALSE;
+    if (orig_out && !*orig_out) *orig_out = *slot;
+    *slot = new_fn;
+    VirtualProtect(slot, sizeof(void *), old_prot, &old_prot);
+    return TRUE;
+}
+
+static void install_dsound_hooks(HWND hwnd) {
+    HMODULE hds = GetModuleHandleA("dsound.dll");
+    if (!hds) hds = LoadLibraryA("dsound.dll");
+    if (!hds) return;
+    PFN_DSCreate pCreate = (PFN_DSCreate)(void *)GetProcAddress(hds, "DirectSoundCreate");
+    if (!pCreate) return;
+
+    void *pDS = NULL;
+    if (pCreate(NULL, &pDS, NULL) != S_OK || !pDS) return;
+    void **ds_vt = *(void ***)pDS;
+    PFN_DSSetCoop pSetCoop = (PFN_DSSetCoop)ds_vt[6];
+    PFN_DSCreateBuf pCreateBuf = (PFN_DSCreateBuf)ds_vt[3];
+    PFN_COMRelease pDSRel = (PFN_COMRelease)ds_vt[2];
+    pSetCoop(pDS, hwnd, 1 /* DSSCL_NORMAL */);
+
+    WAVEFORMATEX wfx;
+    zero_mem(&wfx, sizeof(wfx));
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = 1;
+    wfx.nSamplesPerSec = 22050;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = 2;
+    wfx.nAvgBytesPerSec = 44100;
+
+    DWORD desc[5]; /* DSBUFFERDESC (20 bytes) */
+    desc[0] = 20;
+    desc[1] = 0x00000080u; /* DSBCAPS_CTRLVOLUME */
+    desc[2] = 1024;
+    desc[3] = 0;
+    desc[4] = (DWORD)(uintptr_t)&wfx;
+
+    void *pBuf = NULL;
+    if (pCreateBuf(pDS, desc, &pBuf, NULL) == S_OK && pBuf) {
+        void **buf_vt = *(void ***)pBuf;
+        patch_ptr(&ds_vt[3],  (void *)hook_ds_create_buf, (void **)&g_orig_ds_create_buf);
+        patch_ptr(&buf_vt[2], (void *)hook_dsb_release,   (void **)&g_orig_dsb_release);
+        patch_ptr(&buf_vt[12],(void *)hook_dsb_play,      (void **)&g_orig_dsb_play);
+        patch_ptr(&buf_vt[15],(void *)hook_dsb_setvol,    (void **)&g_orig_dsb_setvol);
+        g_orig_dsb_release(pBuf);
+    }
+    pDSRel(pDS);
+}
+
+typedef MMRESULT (WINAPI *PFN_WaveOutWrite)(HWAVEOUT, LPWAVEHDR, UINT);
+static PFN_WaveOutWrite g_orig_wave_out_write = NULL;
+
+static MMRESULT WINAPI hook_waveOutWrite(HWAVEOUT hwo, LPWAVEHDR pwh, UINT cbwh) {
+    if (pwh && pwh->lpData && pwh->dwBufferLength >= 2) {
+        int pct = effective_audio_pct(0);
+        if (pct < 100) {
+            int16_t *samples = (int16_t *)pwh->lpData;
+            DWORD count = pwh->dwBufferLength / 2;
+            if (pct <= 0) {
+                zero_mem(samples, count * 2);
+            } else {
+                for (DWORD i = 0; i < count; i++) {
+                    samples[i] = (int16_t)(((int)samples[i] * pct) / 100);
+                }
+            }
+        }
+    }
+    return g_orig_wave_out_write(hwo, pwh, cbwh);
+}
+
+/* =========================================================================
+ * Global State, Scaling, Display Mode & Overlay UI
+ * ========================================================================= */
+static volatile LONG g_initialized = 0;
+static volatile LONG g_stop = 0;
+static volatile LONG g_hide_cursor = 0;
+static volatile LONG g_synth_cx = -10000;
+static volatile LONG g_synth_cy = -10000;
+static volatile LONG g_synth_tick = 0;
+static WNDPROC g_orig_wndproc = NULL;
+static HWND g_main_hwnd = NULL;
+static HANDLE g_thread = NULL;
+
+static LONG g_orig_style = 0;
+static LONG g_orig_exstyle = 0;
+static BOOL g_native_fs = FALSE;
+static BOOL g_bars_dirty = TRUE;
+
+/* Offscreen 800x600 mirror + DIBSection compose buffer (GUI thread only) */
+static HDC g_frame_dc = NULL;
+static HBITMAP g_frame_bmp = NULL;
+static HDC g_comp_dc = NULL;
+static HBITMAP g_comp_bmp = NULL;
+static uint32_t *g_comp_bits = NULL;
+static HFONT g_font_title = NULL;
+static HFONT g_font_ui = NULL;
+static HFONT g_font_small = NULL;
+
+/* FPS counter tracking */
+static DWORD g_fps_last_tick = 0;
+static int g_fps_frames = 0;
+static int g_fps_value = 60;
+
+/* Options Overlay UI state (GUI thread only, read via atomics from pad thread) */
+static volatile LONG g_menu_open = 0;
+static volatile LONG g_capturing_key = 0;
+static int g_menu_tab = 0;     /* 0=Graphics, 1=Audio, 2=Controls, 3=Gameplay */
+static int g_menu_row = 0;
+static int g_capture_act = 0;
+static DWORD g_capture_deadline = 0;
+static BOOL g_on_config_screen = FALSE;
+static BOOL g_hover_cfg_btn = FALSE;
+
+/* Clickable "Options (F10)" pill on MGQ's *config screen (800x600 coords) */
+#define CFG_OPT_X1 650
+#define CFG_OPT_Y1 556
+#define CFG_OPT_X2 786
+#define CFG_OPT_Y2 588
+
+/* Options panel geometry in 800x600 canvas space */
+#define OPT_PX1 52
+#define OPT_PY1 34
+#define OPT_PX2 748
+#define OPT_PY2 566
+#define OPT_TAB_Y1 46
+#define OPT_TAB_Y2 80
+#define OPT_LIST_Y1 92
+#define OPT_ROW_H 30
+
+static int tab_row_count(int tab) {
+    switch (tab) {
+        case 0: return 8;              /* Graphics */
+        case 1: return 5;              /* Audio */
+        case 2: return ACT_COUNT + 1;  /* 11 keys + Reset Controls */
+        case 3: return 5;              /* 4 Gameplay/Controller + Reset All */
+        default: return 0;
+    }
+}
+
+/* Forward declarations */
+typedef BOOL  (WINAPI *PFN_BitBlt)(HDC, int, int, int, int, HDC, int, int, DWORD);
+typedef BOOL  (WINAPI *PFN_StretchBlt)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD);
+typedef BOOL  (WINAPI *PFN_GetCursorPos)(LPPOINT);
+typedef SHORT (WINAPI *PFN_GetAsyncKeyState)(int);
+
+static PFN_BitBlt           g_orig_bitblt       = NULL;
+static PFN_StretchBlt       g_orig_stretchblt   = NULL;
+static PFN_GetCursorPos     g_orig_getcursorpos = NULL;
+static PFN_GetAsyncKeyState g_orig_getasynckey  = NULL;
+
+static void send_key(WORD vk, BOOL down);
+static void tap_key(WORD vk);
+static void tap_alt_enter(void);
+static void send_mouse_btn(DWORD flag);
+static void send_mouse_wheel(int delta);
+static void click_game_xy(HWND main_hwnd, DWORD my_pid, int gx, int gy);
+static void advance_dialogue(HWND main_hwnd, DWORD my_pid);
+static void present_to_window(HWND hwnd, HDC target_dc);
+static void apply_display_mode(HWND hwnd, BOOL force);
+
+/* Compute active 800x600 viewport rectangle inside hwnd's current client rect */
+static BOOL get_present_rect(HWND hwnd, int *ox, int *oy, int *ow, int *oh, int *out_cw, int *out_ch) {
+    RECT rc;
+    if (!hwnd || !GetClientRect(hwnd, &rc)) return FALSE;
+    int cw = rc.right - rc.left;
+    int ch = rc.bottom - rc.top;
+    if (cw <= 0 || ch <= 0) return FALSE;
+    if (out_cw) *out_cw = cw;
+    if (out_ch) *out_ch = ch;
+    if (g_opt.aspect_mode == 0) {
+        /* Keep 4:3 */
+        int dw, dh;
+        if (cw * GAME_H <= ch * GAME_W) {
+            dw = cw;
+            dh = (cw * GAME_H) / GAME_W;
+        } else {
+            dh = ch;
+            dw = (ch * GAME_W) / GAME_H;
+        }
+        *ox = (cw - dw) / 2;
+        *oy = (ch - dh) / 2;
+        *ow = dw;
+        *oh = dh;
+    } else {
+        *ox = 0; *oy = 0; *ow = cw; *oh = ch;
+    }
+    return TRUE;
+}
+
+static void client_to_game_xy(HWND hwnd, int cx, int cy, int *gx, int *gy) {
+    int ox, oy, ow, oh, cw, ch;
+    if (!get_present_rect(hwnd, &ox, &oy, &ow, &oh, &cw, &ch) || ow <= 0 || oh <= 0) {
+        *gx = cx; *gy = cy; return;
+    }
+    int x = ((cx - ox) * GAME_W) / ow;
+    int y = ((cy - oy) * GAME_H) / oh;
+    *gx = clamp_i(x, 0, GAME_W - 1);
+    *gy = clamp_i(y, 0, GAME_H - 1);
+}
+
+static void game_to_client_xy(HWND hwnd, int gx, int gy, int *cx, int *cy) {
+    int ox, oy, ow, oh, cw, ch;
+    if (!get_present_rect(hwnd, &ox, &oy, &ow, &oh, &cw, &ch) || ow <= 0 || oh <= 0) {
+        *cx = gx; *cy = gy; return;
+    }
+    *cx = ox + (clamp_i(gx, 0, GAME_W - 1) * ow) / GAME_W;
+    *cy = oy + (clamp_i(gy, 0, GAME_H - 1) * oh) / GAME_H;
+}
+
+static BOOL check_on_config_screen(void) {
+    int raw = *NS_BTN_COUNT_PTR;
+    if (raw < 20 || raw > 256) return FALSE;
+    BOOL has101 = FALSE, has141 = FALSE, has188 = FALSE, has202 = FALSE;
+    for (int i = 0; i < raw; i++) {
+        int id = NS_BTN_ID_ARR[i];
+        if (id == 101) has101 = TRUE;
+        else if (id == 141) has141 = TRUE;
+        else if (id == 188) has188 = TRUE;
+        else if (id == 202) has202 = TRUE;
+    }
+    return (has101 && has141 && has188 && has202);
+}
+
+/* =========================================================================
+ * Display Mode & Window Sizing (GUI thread)
+ * ========================================================================= */
+static void get_work_area(int *wx, int *wy, int *ww, int *wh) {
+    RECT rc;
+    if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &rc, 0) && rc.right > rc.left && rc.bottom > rc.top) {
+        *wx = rc.left; *wy = rc.top; *ww = rc.right - rc.left; *wh = rc.bottom - rc.top;
+        return;
+    }
+    *wx = 0; *wy = 0;
+    *ww = GetSystemMetrics(SM_CXSCREEN);
+    *wh = GetSystemMetrics(SM_CYSCREEN);
+    if (*ww < GAME_W) *ww = GAME_W;
+    if (*wh < GAME_H) *wh = GAME_H;
+}
+
+static void get_monitor_rect(HWND hwnd, int *mx, int *my, int *mw, int *mh) {
+    HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    zero_mem(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (hmon && GetMonitorInfoA(hmon, &mi)) {
+        *mx = mi.rcMonitor.left;
+        *my = mi.rcMonitor.top;
+        *mw = mi.rcMonitor.right - mi.rcMonitor.left;
+        *mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if (*mw > 0 && *mh > 0) return;
+    }
+    *mx = 0; *my = 0;
+    *mw = GetSystemMetrics(SM_CXSCREEN);
+    *mh = GetSystemMetrics(SM_CYSCREEN);
+}
+
+static void compute_res_client(int res_idx, int ww, int wh, int margin_w, int margin_h, int *out_w, int *out_h) {
+    int idx = clamp_i(res_idx, 0, NUM_RESOLUTIONS - 1);
+    int cw = RESOLUTIONS[idx].w;
+    int ch = RESOLUTIONS[idx].h;
+    int max_w = ww - margin_w; if (max_w < GAME_W) max_w = GAME_W;
+    int max_h = wh - margin_h; if (max_h < GAME_H) max_h = GAME_H;
+    if (cw == 0 || ch == 0) {
+        if (max_w * 3 <= max_h * 4) { cw = max_w; ch = (cw * 3) / 4; }
+        else { ch = max_h; cw = (ch * 4) / 3; }
+    } else if (cw > max_w || ch > max_h) {
+        if (cw * max_h >= ch * max_w) {
+            ch = (ch * max_w) / cw;
+            cw = max_w;
+        } else {
+            cw = (cw * max_h) / ch;
+            ch = max_h;
+        }
+        if (cw < GAME_W) cw = GAME_W;
+        if (ch < GAME_H) ch = GAME_H;
+    }
+    *out_w = cw;
+    *out_h = ch;
+}
+
+static void apply_display_mode(HWND hwnd, BOOL force) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (!g_orig_style) {
+        g_orig_style   = GetWindowLongA(hwnd, GWL_STYLE);
+        g_orig_exstyle = GetWindowLongA(hwnd, GWL_EXSTYLE);
+        /* Black window background eliminates white flash during resize */
+        SetClassLongA(hwnd, GCL_HBRBACKGROUND, (LONG)(intptr_t)GetStockObject(BLACK_BRUSH));
+    }
+    if (!force && g_opt.display_mode == 0 && g_opt.resolution == 0 &&
+        !g_opt.resizable_window && !g_opt.always_on_top) {
+        return;
+    }
+
+    if (g_native_fs && g_opt.display_mode != 3) {
+        tap_alt_enter();
+        g_native_fs = FALSE;
+    }
+
+    HWND z_order = g_opt.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST;
+    if (g_opt.display_mode == 0) {
+        LONG style = g_orig_style;
+        if (g_opt.resizable_window) style |= (WS_THICKFRAME | WS_MAXIMIZEBOX);
+        else style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+        SetWindowLongA(hwnd, GWL_STYLE, style);
+        SetWindowLongA(hwnd, GWL_EXSTYLE, g_orig_exstyle);
+        int wx, wy, ww, wh, cw, ch;
+        get_work_area(&wx, &wy, &ww, &wh);
+        compute_res_client(g_opt.resolution, ww, wh, 16, 48, &cw, &ch);
+        RECT r = { 0, 0, cw, ch };
+        AdjustWindowRectEx(&r, (DWORD)style, FALSE, (DWORD)g_orig_exstyle);
+        int ow = r.right - r.left;
+        int oh = r.bottom - r.top;
+        int px = wx + ((ww > ow) ? (ww - ow) / 2 : 0);
+        int py = wy + ((wh > oh) ? (wh - oh) / 2 : 0);
+        SetWindowPos(hwnd, z_order, px, py, ow, oh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else if (g_opt.display_mode == 1) {
+        SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE));
+        SetWindowLongA(hwnd, GWL_EXSTYLE, 0);
+        int wx, wy, ww, wh, cw, ch;
+        get_work_area(&wx, &wy, &ww, &wh);
+        compute_res_client(g_opt.resolution, ww, wh, 0, 0, &cw, &ch);
+        int px = wx + ((ww > cw) ? (ww - cw) / 2 : 0);
+        int py = wy + ((wh > ch) ? (wh - ch) / 2 : 0);
+        SetWindowPos(hwnd, z_order, px, py, cw, ch, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else if (g_opt.display_mode == 2) {
+        int mx, my, mw, mh;
+        get_monitor_rect(hwnd, &mx, &my, &mw, &mh);
+        SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE));
+        SetWindowLongA(hwnd, GWL_EXSTYLE, 0);
+        SetWindowPos(hwnd, g_opt.always_on_top ? HWND_TOPMOST : HWND_TOP,
+                     mx, my, mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else if (g_opt.display_mode == 3) {
+        if (!g_native_fs) {
+            SetWindowLongA(hwnd, GWL_STYLE, g_orig_style);
+            SetWindowLongA(hwnd, GWL_EXSTYLE, g_orig_exstyle);
+            tap_alt_enter();
+            g_native_fs = TRUE;
+        }
+    }
+    g_bars_dirty = TRUE;
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+/* =========================================================================
+ * GDI Compose Buffer & Options Overlay Renderer (GUI thread)
+ * ========================================================================= */
+static void ensure_gdi_buffers(HDC ref_dc) {
+    if (!g_frame_dc) {
+        g_frame_dc = CreateCompatibleDC(ref_dc);
+        g_frame_bmp = CreateCompatibleBitmap(ref_dc, GAME_W, GAME_H);
+        SelectObject(g_frame_dc, g_frame_bmp);
+        PatBlt(g_frame_dc, 0, 0, GAME_W, GAME_H, BLACKNESS);
+    }
+    if (!g_comp_dc) {
+        BITMAPINFO bmi;
+        zero_mem(&bmi, sizeof(bmi));
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = GAME_W;
+        bmi.bmiHeader.biHeight = -GAME_H; /* top-down 32-bit BGRA */
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        g_comp_dc = CreateCompatibleDC(ref_dc);
+        g_comp_bmp = CreateDIBSection(ref_dc, &bmi, DIB_RGB_COLORS, (void **)&g_comp_bits, NULL, 0);
+        SelectObject(g_comp_dc, g_comp_bmp);
+    }
+    if (!g_font_title) {
+        g_font_title = CreateFontA(-18, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                   DEFAULT_PITCH | FF_SWISS, "MS Gothic");
+        g_font_ui    = CreateFontA(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                   DEFAULT_PITCH | FF_SWISS, "MS Gothic");
+        g_font_small = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                   DEFAULT_PITCH | FF_SWISS, "MS Gothic");
+    }
+}
+
+static void fill_solid_rect(HDC dc, int x1, int y1, int x2, int y2, COLORREF col) {
+    RECT r = { x1, y1, x2, y2 };
+    HBRUSH br = CreateSolidBrush(col);
+    FillRect(dc, &r, br);
+    DeleteObject(br);
+}
+
+static void draw_box_border(HDC dc, int x1, int y1, int x2, int y2, COLORREF col) {
+    RECT r = { x1, y1, x2, y2 };
+    HBRUSH br = CreateSolidBrush(col);
+    FrameRect(dc, &r, br);
+    DeleteObject(br);
+}
+
+static void draw_text_rect(HDC dc, HFONT font, COLORREF col, int x1, int y1, int x2, int y2, const char *txt, UINT fmt) {
+    RECT r = { x1, y1, x2, y2 };
+    HFONT old = (HFONT)SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, col);
+    DrawTextA(dc, txt, -1, &r, fmt | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
+static void get_row_info(int tab, int row, char *label, int lcap, char *val, int vcap, int *is_slider, int *slider_pct, char *help, int hcap) {
+    *is_slider = 0;
+    *slider_pct = 0;
+    label[0] = val[0] = help[0] = 0;
+    char nb[32];
+
+    if (tab == 0) {
+        switch (row) {
+            case 0:
+                str_copy(label, lcap, "Display Mode");
+                str_copy(val, vcap, DISPLAY_MODES[clamp_i(g_opt.display_mode, 0, NUM_DISPLAY_MODES - 1)]);
+                str_copy(help, hcap, "Windowed, Borderless, Windowed Fullscreen, or Exclusive Fullscreen.");
+                break;
+            case 1:
+                str_copy(label, lcap, "Resolution");
+                str_copy(val, vcap, RESOLUTIONS[clamp_i(g_opt.resolution, 0, NUM_RESOLUTIONS - 1)].label);
+                str_copy(help, hcap, "Window resolution for Windowed & Borderless modes (auto-clamped).");
+                break;
+            case 2:
+                str_copy(label, lcap, "Aspect Ratio");
+                str_copy(val, vcap, ASPECT_MODES[g_opt.aspect_mode ? 1 : 0]);
+                str_copy(help, hcap, "Keep 4:3 with centered black bars, or Stretch to fill the window.");
+                break;
+            case 3:
+                str_copy(label, lcap, "Scaling Filter");
+                str_copy(val, vcap, SCALE_FILTERS[g_opt.scale_filter ? 1 : 0]);
+                str_copy(help, hcap, "Smooth (bilinear HALFTONE) or Sharp (nearest-neighbor) scaling.");
+                break;
+            case 4:
+                str_copy(label, lcap, "Resizable Window");
+                str_copy(val, vcap, g_opt.resizable_window ? "On" : "Off");
+                str_copy(help, hcap, "Allow dragging window edges and clicking Maximize in Windowed mode.");
+                break;
+            case 5:
+                str_copy(label, lcap, "Always on Top");
+                str_copy(val, vcap, g_opt.always_on_top ? "On" : "Off");
+                str_copy(help, hcap, "Keep the game window above other desktop windows.");
+                break;
+            case 6:
+                str_copy(label, lcap, "Screen Brightness");
+                *is_slider = 1;
+                *slider_pct = ((g_opt.brightness + 40) * 100) / 80;
+                if (g_opt.brightness > 0) { str_copy(val, vcap, "+"); int_to_str(g_opt.brightness, nb, sizeof(nb)); str_cat(val, vcap, nb); }
+                else int_to_str(g_opt.brightness, val, vcap);
+                str_cat(val, vcap, "%");
+                str_copy(help, hcap, "Adjust overall screen brightness (-40% to +40%).");
+                break;
+            case 7:
+                str_copy(label, lcap, "FPS Counter");
+                str_copy(val, vcap, g_opt.show_fps ? "On" : "Off");
+                str_copy(help, hcap, "Show a live frame-rate badge in the bottom-right corner.");
+                break;
+        }
+    } else if (tab == 1) {
+        switch (row) {
+            case 0:
+                str_copy(label, lcap, "Master Volume");
+                *is_slider = 1; *slider_pct = g_opt.master_vol;
+                int_to_str(g_opt.master_vol, val, vcap); str_cat(val, vcap, "%");
+                str_copy(help, hcap, "Master volume multiplier for all music and sound effects.");
+                break;
+            case 1:
+                str_copy(label, lcap, "Music (BGM) Volume");
+                *is_slider = 1; *slider_pct = g_opt.bgm_vol;
+                int_to_str(g_opt.bgm_vol, val, vcap); str_cat(val, vcap, "%");
+                str_copy(help, hcap, "Live volume scale for background music (OGG / DirectSound).");
+                break;
+            case 2:
+                str_copy(label, lcap, "Sound Effects (SE) Volume");
+                *is_slider = 1; *slider_pct = g_opt.se_vol;
+                int_to_str(g_opt.se_vol, val, vcap); str_cat(val, vcap, "%");
+                str_copy(help, hcap, "Live volume scale for sound effects and battle audio.");
+                break;
+            case 3:
+                str_copy(label, lcap, "Mute All Audio");
+                str_copy(val, vcap, g_opt.mute_all ? "On" : "Off");
+                str_copy(help, hcap, "Instantly mute or unmute all audio without losing slider levels.");
+                break;
+            case 4:
+                str_copy(label, lcap, "Mute When Unfocused");
+                str_copy(val, vcap, g_opt.mute_unfocused ? "On" : "Off");
+                str_copy(help, hcap, "Automatically mute audio while the game window is unfocused.");
+                break;
+        }
+    } else if (tab == 2) {
+        if (row < ACT_COUNT) {
+            str_copy(label, lcap, ACTION_NAMES[row]);
+            vk_to_name(g_opt.keys[row], val, vcap);
+            str_copy(help, hcap, "Press Enter / Click to rebind this key. Gamepad stays active.");
+        } else {
+            str_copy(label, lcap, "Reset Controls to Default");
+            str_copy(help, hcap, "Restore all keyboard bindings to their default keys.");
+        }
+    } else if (tab == 3) {
+        switch (row) {
+            case 0:
+                str_copy(label, lcap, "Controller Layout");
+                str_copy(val, vcap, PAD_LAYOUTS[g_opt.pad_layout ? 1 : 0]);
+                str_copy(help, hcap, "Swap A/B confirm and cancel mapping for Xbox or Nintendo controllers.");
+                break;
+            case 1:
+                str_copy(label, lcap, "Auto-Hide Mouse Cursor");
+                str_copy(val, vcap, g_opt.auto_hide_cursor ? "On" : "Off");
+                str_copy(help, hcap, "Hide the mouse pointer during gamepad navigation.");
+                break;
+            case 2:
+                str_copy(label, lcap, "Right-Stick Cursor Speed");
+                str_copy(val, vcap, STICK_SPEEDS[clamp_i(g_opt.stick_speed, 0, 3)]);
+                str_copy(help, hcap, "Adjust Right-Stick analog mouse pointer speed.");
+                break;
+            case 3:
+                str_copy(label, lcap, "Quick-Save Chord (LT+A/B)");
+                str_copy(val, vcap, g_opt.qsave_chord ? "On" : "Off");
+                str_copy(help, hcap, "Enable LT+A (Quick-Save) and LT+B/X (Quick-Load) during dialogue.");
+                break;
+            case 4:
+                str_copy(label, lcap, "Reset All Options to Default");
+                str_copy(help, hcap, "Restore Graphics, Audio, Controls, and Gameplay settings to defaults.");
+                break;
+        }
+    }
+}
+
+static void render_options_overlay(HDC dc) {
+    /* Dim underlying 800x600 game image by 55% for a crisp translucent backdrop */
+    if (g_comp_bits) {
+        int total = GAME_W * GAME_H;
+        for (int i = 0; i < total; i++) {
+            uint32_t px = g_comp_bits[i];
+            uint32_t r = ((px >> 16) & 0xFFu) * 45u / 100u;
+            uint32_t g = ((px >>  8) & 0xFFu) * 45u / 100u;
+            uint32_t b = ( px        & 0xFFu) * 45u / 100u;
+            g_comp_bits[i] = (r << 16) | (g << 8) | b;
+        }
+    }
+
+    /* Main panel background + gold double border */
+    fill_solid_rect(dc, OPT_PX1, OPT_PY1, OPT_PX2, OPT_PY2, RGB(18, 22, 38));
+    draw_box_border(dc, OPT_PX1, OPT_PY1, OPT_PX2, OPT_PY2, RGB(212, 178, 96));
+    draw_box_border(dc, OPT_PX1 + 2, OPT_PY1 + 2, OPT_PX2 - 2, OPT_PY2 - 2, RGB(88, 76, 48));
+
+    /* Category tabs */
+    static const char *const TABS[4] = { "Graphics", "Audio", "Controls", "Gameplay" };
+    int tab_w = (OPT_PX2 - OPT_PX1 - 24) / 4;
+    for (int t = 0; t < 4; t++) {
+        int tx1 = OPT_PX1 + 12 + t * tab_w;
+        int tx2 = tx1 + tab_w - 6;
+        BOOL active = (t == g_menu_tab);
+        fill_solid_rect(dc, tx1, OPT_TAB_Y1, tx2, OPT_TAB_Y2, active ? RGB(44, 62, 108) : RGB(24, 30, 50));
+        draw_box_border(dc, tx1, OPT_TAB_Y1, tx2, OPT_TAB_Y2, active ? RGB(230, 198, 114) : RGB(70, 82, 116));
+        draw_text_rect(dc, g_font_title, active ? RGB(255, 244, 196) : RGB(180, 192, 220),
+                       tx1, OPT_TAB_Y1, tx2, OPT_TAB_Y2, TABS[t], DT_CENTER);
+    }
+
+    /* Rows */
+    int n = tab_row_count(g_menu_tab);
+    char label[64], val[64], help[128], cur_help[128];
+    cur_help[0] = 0;
+
+    for (int r = 0; r < n; r++) {
+        int ry1 = OPT_LIST_Y1 + r * OPT_ROW_H;
+        int ry2 = ry1 + OPT_ROW_H - 2;
+        int is_slider = 0, slider_pct = 0;
+        get_row_info(g_menu_tab, r, label, sizeof(label), val, sizeof(val), &is_slider, &slider_pct, help, sizeof(help));
+        BOOL sel = (r == g_menu_row);
+        if (sel) str_copy(cur_help, sizeof(cur_help), help);
+
+        if (sel) {
+            fill_solid_rect(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, RGB(40, 56, 98));
+            draw_box_border(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, RGB(140, 180, 245));
+        } else if ((r & 1) == 1) {
+            fill_solid_rect(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, RGB(22, 27, 46));
+        }
+
+        BOOL is_action = (g_menu_tab == 2 && r == ACT_COUNT) || (g_menu_tab == 3 && r == 4);
+        if (is_action) {
+            draw_text_rect(dc, g_font_title, RGB(246, 206, 98), OPT_PX1 + 24, ry1, OPT_PX2 - 24, ry2, label, DT_CENTER);
+            continue;
+        }
+
+        draw_text_rect(dc, g_font_ui, sel ? RGB(255, 255, 255) : RGB(224, 230, 244),
+                       OPT_PX1 + 26, ry1, OPT_PX1 + 340, ry2, label, DT_LEFT);
+
+        if (is_slider) {
+            int gx1 = OPT_PX1 + 356;
+            int gx2 = OPT_PX2 - 96;
+            int gy1 = ry1 + 10;
+            int gy2 = ry2 - 8;
+            fill_solid_rect(dc, gx1, gy1, gx2, gy2, RGB(34, 42, 68));
+            int fw = ((gx2 - gx1) * clamp_i(slider_pct, 0, 100)) / 100;
+            if (fw > 0) fill_solid_rect(dc, gx1, gy1, gx1 + fw, gy2, RGB(64, 214, 128));
+            draw_box_border(dc, gx1, gy1, gx2, gy2, RGB(96, 118, 160));
+            draw_text_rect(dc, g_font_ui, RGB(142, 224, 255), gx2 + 8, ry1, OPT_PX2 - 24, ry2, val, DT_RIGHT);
+        } else if (g_menu_tab == 2) {
+            char kb[80];
+            kb[0] = 0; str_cat(kb, sizeof(kb), "[ "); str_cat(kb, sizeof(kb), val); str_cat(kb, sizeof(kb), " ]");
+            draw_text_rect(dc, g_font_ui, RGB(250, 214, 110), OPT_PX1 + 356, ry1, OPT_PX2 - 24, ry2, kb, DT_RIGHT);
+        } else {
+            char disp[80];
+            disp[0] = 0; str_cat(disp, sizeof(disp), "< "); str_cat(disp, sizeof(disp), val); str_cat(disp, sizeof(disp), " >");
+            draw_text_rect(dc, g_font_ui, RGB(142, 224, 255), OPT_PX1 + 356, ry1, OPT_PX2 - 24, ry2, disp, DT_RIGHT);
+        }
+    }
+
+    /* Footer help bar + Close button */
+    int fy1 = OPT_PY2 - 58;
+    fill_solid_rect(dc, OPT_PX1 + 12, fy1, OPT_PX2 - 12, OPT_PY2 - 12, RGB(12, 16, 30));
+    draw_box_border(dc, OPT_PX1 + 12, fy1, OPT_PX2 - 12, OPT_PY2 - 12, RGB(70, 82, 116));
+    draw_text_rect(dc, g_font_small, RGB(224, 232, 248), OPT_PX1 + 22, fy1 + 2, OPT_PX2 - 110, fy1 + 24, cur_help, DT_LEFT);
+    draw_text_rect(dc, g_font_small, RGB(148, 164, 198), OPT_PX1 + 22, fy1 + 22, OPT_PX2 - 110, OPT_PY2 - 14,
+                   "Left/Right: Adjust | Q/W or LB/RB: Tab | Click or Esc/F10: Save & Close", DT_LEFT);
+
+    /* Close button */
+    int cx1 = OPT_PX2 - 98, cy1 = fy1 + 8, cx2 = OPT_PX2 - 20, cy2 = OPT_PY2 - 20;
+    fill_solid_rect(dc, cx1, cy1, cx2, cy2, RGB(64, 42, 54));
+    draw_box_border(dc, cx1, cy1, cx2, cy2, RGB(212, 178, 96));
+    draw_text_rect(dc, g_font_ui, RGB(255, 240, 220), cx1, cy1, cx2, cy2, "Close", DT_CENTER);
+
+    /* Key-capture modal overlay */
+    if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
+        int mx1 = 180, my1 = 225, mx2 = 620, my2 = 365;
+        fill_solid_rect(dc, mx1, my1, mx2, my2, RGB(14, 18, 34));
+        draw_box_border(dc, mx1, my1, mx2, my2, RGB(236, 200, 108));
+        draw_box_border(dc, mx1 + 2, my1 + 2, mx2 - 2, my2 - 2, RGB(104, 134, 196));
+        char hdr[96];
+        str_copy(hdr, sizeof(hdr), "Rebind: ");
+        str_cat(hdr, sizeof(hdr), ACTION_NAMES[clamp_i(g_capture_act, 0, ACT_COUNT - 1)]);
+        draw_text_rect(dc, g_font_title, RGB(142, 224, 255), mx1 + 16, my1 + 18, mx2 - 16, my1 + 48, hdr, DT_CENTER);
+        draw_text_rect(dc, g_font_ui, RGB(255, 255, 255), mx1 + 16, my1 + 58, mx2 - 16, my1 + 88, "Press any new key...", DT_CENTER);
+        const char *hint = (g_capture_act == ACT_CANCEL) ? "Wait 4s to cancel" : "Press Esc or wait 4s to cancel";
+        draw_text_rect(dc, g_font_small, RGB(164, 178, 208), mx1 + 16, my1 + 98, mx2 - 16, my1 + 124, hint, DT_CENTER);
+    }
+}
+
+static void apply_brightness_to_comp(void) {
+    if (!g_comp_bits || g_opt.brightness == 0) return;
+    int total = GAME_W * GAME_H;
+    int b = g_opt.brightness;
+    if (b < 0) {
+        int scale = 100 + b; /* 60..90 */
+        for (int i = 0; i < total; i++) {
+            uint32_t px = g_comp_bits[i];
+            uint32_t r = ((px >> 16) & 0xFFu) * (uint32_t)scale / 100u;
+            uint32_t g = ((px >>  8) & 0xFFu) * (uint32_t)scale / 100u;
+            uint32_t bl = (px        & 0xFFu) * (uint32_t)scale / 100u;
+            g_comp_bits[i] = (r << 16) | (g << 8) | bl;
+        }
+    } else {
+        int add = (b * 180) / 100;
+        for (int i = 0; i < total; i++) {
+            uint32_t px = g_comp_bits[i];
+            int r  = (int)((px >> 16) & 0xFFu) + add; if (r  > 255) r  = 255;
+            int g  = (int)((px >>  8) & 0xFFu) + add; if (g  > 255) g  = 255;
+            int bl = (int)( px        & 0xFFu) + add; if (bl > 255) bl = 255;
+            g_comp_bits[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+        }
+    }
+}
+
+static void present_to_window(HWND hwnd, HDC target_dc) {
+    if (!hwnd || !g_frame_dc) return;
+    HDC hdc = target_dc ? target_dc : GetDC(hwnd);
+    if (!hdc) return;
+
+    int ox, oy, ow, oh, cw, ch;
+    if (!get_present_rect(hwnd, &ox, &oy, &ow, &oh, &cw, &ch)) {
+        if (!target_dc) ReleaseDC(hwnd, hdc);
+        return;
+    }
+
+    /* Update FPS counter */
+    if (g_opt.show_fps) {
+        g_fps_frames++;
+        DWORD now = GetTickCount();
+        if (g_fps_last_tick == 0) g_fps_last_tick = now;
+        else if (now - g_fps_last_tick >= 500) {
+            g_fps_value = (int)((g_fps_frames * 1000u) / (now - g_fps_last_tick));
+            if (g_fps_value > 999) g_fps_value = 999;
+            g_fps_frames = 0;
+            g_fps_last_tick = now;
+        }
+    }
+
+    g_on_config_screen = check_on_config_screen();
+    BOOL menu_open = (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0);
+    BOOL need_compose = menu_open || g_opt.brightness != 0 || g_opt.show_fps || g_on_config_screen;
+
+    HDC src_dc = g_frame_dc;
+    if (need_compose && g_comp_dc) {
+        g_orig_bitblt(g_comp_dc, 0, 0, GAME_W, GAME_H, g_frame_dc, 0, 0, SRCCOPY);
+        if (g_opt.brightness != 0) apply_brightness_to_comp();
+        if (g_on_config_screen && !menu_open) {
+            fill_solid_rect(g_comp_dc, CFG_OPT_X1, CFG_OPT_Y1, CFG_OPT_X2, CFG_OPT_Y2,
+                            g_hover_cfg_btn ? RGB(54, 78, 128) : RGB(24, 34, 62));
+            draw_box_border(g_comp_dc, CFG_OPT_X1, CFG_OPT_Y1, CFG_OPT_X2, CFG_OPT_Y2, RGB(224, 190, 108));
+            draw_text_rect(g_comp_dc, g_font_ui, RGB(255, 246, 212),
+                           CFG_OPT_X1, CFG_OPT_Y1, CFG_OPT_X2, CFG_OPT_Y2, "Options (F10)", DT_CENTER);
+        }
+        if (menu_open) render_options_overlay(g_comp_dc);
+        if (g_opt.show_fps) {
+            char fb[24], nb[12];
+            str_copy(fb, sizeof(fb), "FPS: ");
+            int_to_str(g_fps_value, nb, sizeof(nb));
+            str_cat(fb, sizeof(fb), nb);
+            fill_solid_rect(g_comp_dc, GAME_W - 84, GAME_H - 24, GAME_W - 4, GAME_H - 4, RGB(10, 12, 20));
+            draw_text_rect(g_comp_dc, g_font_small, RGB(236, 246, 255),
+                           GAME_W - 84, GAME_H - 24, GAME_W - 4, GAME_H - 4, fb, DT_CENTER);
+        }
+        src_dc = g_comp_dc;
+    }
+
+    if (cw == GAME_W && ch == GAME_H && ox == 0 && oy == 0) {
+        g_orig_bitblt(hdc, 0, 0, GAME_W, GAME_H, src_dc, 0, 0, SRCCOPY);
+    } else {
+        if (g_bars_dirty) {
+            if (ox > 0) PatBlt(hdc, 0, 0, ox, ch, BLACKNESS);
+            if (ox + ow < cw) PatBlt(hdc, ox + ow, 0, cw - (ox + ow), ch, BLACKNESS);
+            if (oy > 0) PatBlt(hdc, ox, 0, ow, oy, BLACKNESS);
+            if (oy + oh < ch) PatBlt(hdc, ox, oy + oh, ow, ch - (oy + oh), BLACKNESS);
+            g_bars_dirty = FALSE;
+        }
+        SetStretchBltMode(hdc, g_opt.scale_filter == 0 ? HALFTONE : COLORONCOLOR);
+        if (g_opt.scale_filter == 0) SetBrushOrgEx(hdc, 0, 0, NULL);
+        g_orig_stretchblt(hdc, ox, oy, ow, oh, src_dc, 0, 0, GAME_W, GAME_H, SRCCOPY);
+    }
+
+    if (!target_dc) ReleaseDC(hwnd, hdc);
+}
+
+/* =========================================================================
+ * IAT Hooks: GDI BitBlt / StretchBlt, GetCursorPos, GetAsyncKeyState
+ * ========================================================================= */
+static BOOL WINAPI hook_BitBlt(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, int x1, int y1, DWORD rop) {
+    if (g_main_hwnd && WindowFromDC(hdcDest) == g_main_hwnd) {
+        ensure_gdi_buffers(hdcDest);
+        g_orig_bitblt(g_frame_dc, x, y, cx, cy, hdcSrc, x1, y1, rop);
+        present_to_window(g_main_hwnd, hdcDest);
+        return TRUE;
+    }
+    return g_orig_bitblt(hdcDest, x, y, cx, cy, hdcSrc, x1, y1, rop);
+}
+
+static BOOL WINAPI hook_StretchBlt(HDC hdcDest, int xd, int yd, int wd, int hd,
+                                   HDC hdcSrc, int xs, int ys, int ws, int hs, DWORD rop) {
+    if (g_main_hwnd && WindowFromDC(hdcDest) == g_main_hwnd) {
+        ensure_gdi_buffers(hdcDest);
+        g_orig_stretchblt(g_frame_dc, 0, 0, GAME_W, GAME_H, hdcSrc, xs, ys, ws, hs, rop);
+        present_to_window(g_main_hwnd, hdcDest);
+        return TRUE;
+    }
+    return g_orig_stretchblt(hdcDest, xd, yd, wd, hd, hdcSrc, xs, ys, ws, hs, rop);
+}
+
+static BOOL WINAPI hook_GetCursorPos(LPPOINT lpPoint) {
+    BOOL ok = g_orig_getcursorpos(lpPoint);
+    if (!ok || !lpPoint || !g_main_hwnd) return ok;
+    int ox, oy, ow, oh, cw, ch;
+    if (!get_present_rect(g_main_hwnd, &ox, &oy, &ow, &oh, &cw, &ch)) return ok;
+    if (cw == GAME_W && ch == GAME_H && ox == 0 && oy == 0) return ok;
+    POINT pt = *lpPoint;
+    ScreenToClient(g_main_hwnd, &pt);
+    int gx, gy;
+    client_to_game_xy(g_main_hwnd, pt.x, pt.y, &gx, &gy);
+    POINT mapped = { gx, gy };
+    ClientToScreen(g_main_hwnd, &mapped);
+    *lpPoint = mapped;
+    return TRUE;
+}
+
+static SHORT WINAPI hook_GetAsyncKeyState(int vKey) {
+    if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) return 0;
+    if (vKey == VK_CONTROL && g_opt.keys[ACT_SKIP] != VK_CONTROL) {
+        /* Map rebound Fast Skip key cleanly to NScripter's Ctrl poll */
+        return g_orig_getasynckey((int)g_opt.keys[ACT_SKIP]);
+    }
+    return g_orig_getasynckey(vKey);
+}
+
+/* =========================================================================
+ * Options Menu Logic (GUI thread)
+ * ========================================================================= */
+static void rebind_action_key(int act, WORD new_vk) {
+    if (act < 0 || act >= ACT_COUNT || !is_bindable_vk(new_vk)) return;
+    WORD old_vk = g_opt.keys[act];
+    for (int i = 0; i < ACT_COUNT; i++) {
+        if (i != act && g_opt.keys[i] == new_vk) {
+            g_opt.keys[i] = old_vk;
+            break;
+        }
+    }
+    g_opt.keys[act] = new_vk;
+    options_save();
+}
+
+static void adjust_option(HWND hwnd, int delta) {
+    BOOL display_dirty = FALSE;
+    BOOL audio_dirty = FALSE;
+    if (g_menu_tab == 0) {
+        switch (g_menu_row) {
+            case 0: g_opt.display_mode = (g_opt.display_mode + delta + NUM_DISPLAY_MODES) % NUM_DISPLAY_MODES; display_dirty = TRUE; break;
+            case 1: g_opt.resolution   = (g_opt.resolution   + delta + NUM_RESOLUTIONS)   % NUM_RESOLUTIONS;   display_dirty = TRUE; break;
+            case 2: g_opt.aspect_mode  = g_opt.aspect_mode ? 0 : 1; g_bars_dirty = TRUE; break;
+            case 3: g_opt.scale_filter = g_opt.scale_filter ? 0 : 1; break;
+            case 4: g_opt.resizable_window = g_opt.resizable_window ? 0 : 1; display_dirty = TRUE; break;
+            case 5: g_opt.always_on_top    = g_opt.always_on_top ? 0 : 1;    display_dirty = TRUE; break;
+            case 6: g_opt.brightness   = clamp_i(g_opt.brightness + delta * 10, -40, 40); break;
+            case 7: g_opt.show_fps     = g_opt.show_fps ? 0 : 1; break;
+        }
+    } else if (g_menu_tab == 1) {
+        switch (g_menu_row) {
+            case 0: g_opt.master_vol = clamp_i(g_opt.master_vol + delta * 5, 0, 100); audio_dirty = TRUE; break;
+            case 1: g_opt.bgm_vol    = clamp_i(g_opt.bgm_vol    + delta * 5, 0, 100); audio_dirty = TRUE; break;
+            case 2: g_opt.se_vol     = clamp_i(g_opt.se_vol     + delta * 5, 0, 100); audio_dirty = TRUE; break;
+            case 3: g_opt.mute_all   = g_opt.mute_all ? 0 : 1; audio_dirty = TRUE; break;
+            case 4: g_opt.mute_unfocused = g_opt.mute_unfocused ? 0 : 1; audio_dirty = TRUE; break;
+        }
+    } else if (g_menu_tab == 3) {
+        switch (g_menu_row) {
+            case 0: g_opt.pad_layout       = g_opt.pad_layout ? 0 : 1; break;
+            case 1: g_opt.auto_hide_cursor = g_opt.auto_hide_cursor ? 0 : 1; break;
+            case 2: g_opt.stick_speed      = (g_opt.stick_speed + delta + 4) % 4; break;
+            case 3: g_opt.qsave_chord      = g_opt.qsave_chord ? 0 : 1; break;
+        }
+    }
+    if (display_dirty) apply_display_mode(hwnd, TRUE);
+    if (audio_dirty) audio_apply_live();
+    options_save();
+    present_to_window(hwnd, NULL);
+}
+
+static void activate_option(HWND hwnd) {
+    if (g_menu_tab == 2) {
+        if (g_menu_row < ACT_COUNT) {
+            g_capture_act = g_menu_row;
+            g_capture_deadline = GetTickCount() + 4000u;
+            InterlockedExchange(&g_capturing_key, 1);
+            present_to_window(hwnd, NULL);
+        } else {
+            options_reset_controls();
+            options_save();
+            present_to_window(hwnd, NULL);
+        }
+        return;
+    }
+    if (g_menu_tab == 3 && g_menu_row == 4) {
+        options_reset_defaults();
+        apply_display_mode(hwnd, TRUE);
+        audio_apply_live();
+        options_save();
+        present_to_window(hwnd, NULL);
+        return;
+    }
+    adjust_option(hwnd, 1);
+}
+
+static void close_options_menu(HWND hwnd) {
+    InterlockedExchange(&g_capturing_key, 0);
+    InterlockedExchange(&g_menu_open, 0);
+    options_save();
+    g_bars_dirty = TRUE;
+    present_to_window(hwnd, NULL);
+}
+
+static void open_options_menu(HWND hwnd) {
+    InterlockedExchange(&g_capturing_key, 0);
+    InterlockedExchange(&g_menu_open, 1);
+    int n = tab_row_count(g_menu_tab);
+    if (g_menu_row >= n) g_menu_row = 0;
+    present_to_window(hwnd, NULL);
+}
+
+static void handle_menu_nav(HWND hwnd, int action) {
+    if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
+        if (action == PM_CANCEL) {
+            InterlockedExchange(&g_capturing_key, 0);
+            present_to_window(hwnd, NULL);
+        }
+        return;
+    }
+    int n = tab_row_count(g_menu_tab);
+    switch (action) {
+        case PM_UP:
+            g_menu_row = (g_menu_row - 1 + n) % n;
+            present_to_window(hwnd, NULL);
+            break;
+        case PM_DOWN:
+            g_menu_row = (g_menu_row + 1) % n;
+            present_to_window(hwnd, NULL);
+            break;
+        case PM_LEFT:
+            adjust_option(hwnd, -1);
+            break;
+        case PM_RIGHT:
+            adjust_option(hwnd, 1);
+            break;
+        case PM_OK:
+            activate_option(hwnd);
+            break;
+        case PM_CANCEL:
+            close_options_menu(hwnd);
+            break;
+        case PM_PREVTAB:
+            g_menu_tab = (g_menu_tab + 3) % 4;
+            g_menu_row = 0;
+            present_to_window(hwnd, NULL);
+            break;
+        case PM_NEXTTAB:
+            g_menu_tab = (g_menu_tab + 1) % 4;
+            g_menu_row = 0;
+            present_to_window(hwnd, NULL);
+            break;
+    }
+}
+
+/* Trigger an in-game NScripter dialogue mini-button by ID (e.g. 2=WINDOW, 3=SAVE, 4=LOAD, 6=AUTO) */
+static BOOL trigger_mini_button_by_id(HWND hwnd, int target_id) {
+    int raw = *NS_BTN_COUNT_PTR;
+    if (raw <= 0 || raw > 512) return FALSE;
+    for (int i = 0; i < raw; i++) {
+        if (NS_BTN_ID_ARR[i] == target_id) {
+            int cx = (NS_BTN_X1_ARR[i] + NS_BTN_X2_ARR[i]) / 2;
+            int cy = (NS_BTN_Y1_ARR[i] + NS_BTN_Y2_ARR[i]) / 2;
+            if (cx >= 0 && cx < GAME_W && cy >= 0 && cy < GAME_H) {
+                PostMessageA(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(cx, cy));
+                PostMessageA(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
+                PostMessageA(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+/* =========================================================================
+ * Main Window Subclass (Cursor Auto-Hide, Scaling, Mouse Remap, Keys, Overlay)
+ * ========================================================================= */
+static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    WNDPROC orig = g_orig_wndproc;
+
+    if (msg == WM_MGQ_APPLY_DISPLAY) {
+        apply_display_mode(hwnd, (BOOL)wp);
+        return 0;
+    }
+    if (msg == WM_MGQ_APPLY_AUDIO) {
+        audio_apply_live();
+        return 0;
+    }
+    if (msg == WM_MGQ_TOGGLE_MENU) {
+        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) close_options_menu(hwnd);
+        else open_options_menu(hwnd);
+        return 0;
+    }
+    if (msg == WM_MGQ_TOGGLE_FS) {
+        g_opt.display_mode = (g_opt.display_mode == 2) ? 0 : 2;
+        apply_display_mode(hwnd, TRUE);
+        options_save();
+        return 0;
+    }
+    if (msg == WM_MGQ_PAD_MENU) {
+        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
+            handle_menu_nav(hwnd, (int)wp);
+        }
+        return 0;
+    }
+    if (msg == WM_MGQ_REDRAW) {
+        present_to_window(hwnd, NULL);
+        return 0;
+    }
+
+    if (msg == WM_ERASEBKGND) {
+        RECT rc;
+        if (GetClientRect(hwnd, &rc)) {
+            FillRect((HDC)wp, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        }
+        g_bars_dirty = TRUE;
+        return 1;
+    }
+
+    if (msg == WM_SIZE) {
+        g_bars_dirty = TRUE;
+        InvalidateRect(hwnd, NULL, FALSE);
+        return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
+    }
+
+    if (msg == WM_PAINT) {
+        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0 && g_frame_dc) {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            g_bars_dirty = TRUE;
+            present_to_window(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        g_bars_dirty = TRUE;
+    }
+
+    if (msg == WM_SETCURSOR) {
+        if (LOWORD(lp) == HTCLIENT &&
+            InterlockedCompareExchange(&g_menu_open, 0, 0) == 0 &&
+            g_opt.auto_hide_cursor &&
+            InterlockedCompareExchange(&g_hide_cursor, 0, 0) != 0) {
+            SetCursor(NULL);
+            return TRUE;
+        }
+    }
+
+    /* Mouse handling: Options overlay, Config pill button, and scaled-window coordinate remap */
+    if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
+        msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
+        msg == WM_RBUTTONDBLCLK) {
+        int raw_x = (int)(short)LOWORD(lp);
+        int raw_y = (int)(short)HIWORD(lp);
+        int gx, gy;
+        client_to_game_xy(hwnd, raw_x, raw_y, &gx, &gy);
+
+        if (msg == WM_MOUSEMOVE && InterlockedCompareExchange(&g_hide_cursor, 0, 0) != 0) {
+            DWORD age = GetTickCount() - (DWORD)InterlockedCompareExchange(&g_synth_tick, 0, 0);
+            int sx = (int)InterlockedCompareExchange(&g_synth_cx, 0, 0);
+            int sy = (int)InterlockedCompareExchange(&g_synth_cy, 0, 0);
+            if (age > 60u && (iabs32(raw_x - sx) > 6 || iabs32(raw_y - sy) > 6)) {
+                InterlockedExchange(&g_hide_cursor, 0);
+                PostMessageA(hwnd, WM_SETCURSOR, (WPARAM)hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+            }
+        }
+
+        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
+            if (msg == WM_RBUTTONDOWN) {
+                handle_menu_nav(hwnd, PM_CANCEL);
+            } else if (msg == WM_MOUSEMOVE && InterlockedCompareExchange(&g_capturing_key, 0, 0) == 0) {
+                int n = tab_row_count(g_menu_tab);
+                if (gx >= OPT_PX1 + 14 && gx <= OPT_PX2 - 14 && gy >= OPT_LIST_Y1 && gy < OPT_LIST_Y1 + n * OPT_ROW_H) {
+                    int nr = (gy - OPT_LIST_Y1) / OPT_ROW_H;
+                    if (nr != g_menu_row) { g_menu_row = nr; present_to_window(hwnd, NULL); }
+                }
+            } else if (msg == WM_LBUTTONDOWN && InterlockedCompareExchange(&g_capturing_key, 0, 0) == 0) {
+                /* Tab clicks */
+                int tab_w = (OPT_PX2 - OPT_PX1 - 24) / 4;
+                if (gy >= OPT_TAB_Y1 && gy <= OPT_TAB_Y2) {
+                    for (int t = 0; t < 4; t++) {
+                        int tx1 = OPT_PX1 + 12 + t * tab_w;
+                        int tx2 = tx1 + tab_w - 6;
+                        if (gx >= tx1 && gx <= tx2) {
+                            g_menu_tab = t; g_menu_row = 0;
+                            present_to_window(hwnd, NULL);
+                            return 0;
+                        }
+                    }
+                }
+                /* Close button click */
+                int fy1 = OPT_PY2 - 58;
+                if (gx >= OPT_PX2 - 98 && gx <= OPT_PX2 - 20 && gy >= fy1 + 8 && gy <= OPT_PY2 - 20) {
+                    close_options_menu(hwnd);
+                    return 0;
+                }
+                /* Row click */
+                int n = tab_row_count(g_menu_tab);
+                if (gx >= OPT_PX1 + 14 && gx <= OPT_PX2 - 14 && gy >= OPT_LIST_Y1 && gy < OPT_LIST_Y1 + n * OPT_ROW_H) {
+                    g_menu_row = (gy - OPT_LIST_Y1) / OPT_ROW_H;
+                    /* Slider direct click */
+                    if ((g_menu_tab == 0 && g_menu_row == 6) || (g_menu_tab == 1 && g_menu_row <= 2)) {
+                        int gx1 = OPT_PX1 + 356, gx2 = OPT_PX2 - 96;
+                        if (gx >= gx1 - 6 && gx <= gx2 + 6) {
+                            int pct = clamp_i(((gx - gx1) * 100) / (gx2 - gx1), 0, 100);
+                            if (g_menu_tab == 0 && g_menu_row == 6) {
+                                int br = ((pct * 80) / 100) - 40;
+                                g_opt.brightness = clamp_i(((br + (br >= 0 ? 5 : -5)) / 10) * 10, -40, 40);
+                            } else {
+                                int v = ((pct + 2) / 5) * 5;
+                                if (g_menu_row == 0) g_opt.master_vol = v;
+                                else if (g_menu_row == 1) g_opt.bgm_vol = v;
+                                else g_opt.se_vol = v;
+                                audio_apply_live();
+                            }
+                            options_save();
+                            present_to_window(hwnd, NULL);
+                            return 0;
+                        }
+                    }
+                    activate_option(hwnd);
+                }
+            }
+            return 0;
+        }
+
+        /* Clickable Options pill on *config screen */
+        if (g_on_config_screen) {
+            BOOL over = (gx >= CFG_OPT_X1 && gx <= CFG_OPT_X2 && gy >= CFG_OPT_Y1 && gy <= CFG_OPT_Y2);
+            if (msg == WM_MOUSEMOVE && over != g_hover_cfg_btn) {
+                g_hover_cfg_btn = over;
+                present_to_window(hwnd, NULL);
+            }
+            if (msg == WM_LBUTTONDOWN && over) {
+                open_options_menu(hwnd);
+                return 0;
+            }
+        }
+
+        /* Forward remapped 800x600 coordinates to NScripter */
+        lp = MAKELPARAM(gx, gy);
+        return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
+    }
+
+    /* Keyboard handling: Options overlay, Key capture, and Rebindable Keys */
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+        WORD vk = (WORD)wp;
+        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
+            if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
+                if (vk == VK_ESCAPE && g_capture_act != ACT_CANCEL) {
+                    InterlockedExchange(&g_capturing_key, 0);
+                    present_to_window(hwnd, NULL);
+                    return 0;
+                }
+                if (is_bindable_vk(vk)) {
+                    rebind_action_key(g_capture_act, vk);
+                    InterlockedExchange(&g_capturing_key, 0);
+                    present_to_window(hwnd, NULL);
+                }
+                return 0;
+            }
+            if (vk == VK_UP) handle_menu_nav(hwnd, PM_UP);
+            else if (vk == VK_DOWN) handle_menu_nav(hwnd, PM_DOWN);
+            else if (vk == VK_LEFT) handle_menu_nav(hwnd, PM_LEFT);
+            else if (vk == VK_RIGHT) handle_menu_nav(hwnd, PM_RIGHT);
+            else if (vk == VK_RETURN || vk == VK_SPACE) handle_menu_nav(hwnd, PM_OK);
+            else if (vk == VK_ESCAPE || vk == g_opt.keys[ACT_OPTIONS]) handle_menu_nav(hwnd, PM_CANCEL);
+            else if (vk == 'Q' || vk == VK_PRIOR) handle_menu_nav(hwnd, PM_PREVTAB);
+            else if (vk == 'W' || vk == VK_NEXT || vk == VK_TAB) handle_menu_nav(hwnd, PM_NEXTTAB);
+            return 0;
+        }
+
+        /* Open Options hotkey */
+        if (vk == g_opt.keys[ACT_OPTIONS]) {
+            open_options_menu(hwnd);
+            return 0;
+        }
+        /* Toggle Windowed Fullscreen hotkey */
+        if (vk == g_opt.keys[ACT_FULLSCREEN]) {
+            PostMessageA(hwnd, WM_MGQ_TOGGLE_FS, 0, 0);
+            return 0;
+        }
+        /* Rebound actions (only trigger on non-autorepeat for one-shot actions) */
+        BOOL first_press = ((lp & 0x40000000L) == 0);
+        if (vk == g_opt.keys[ACT_ADVANCE] && vk != VK_RETURN && vk != VK_SPACE) {
+            return orig ? CallWindowProcA(orig, hwnd, msg, VK_RETURN, lp) : 0;
+        }
+        if (vk == g_opt.keys[ACT_CANCEL] && vk != VK_ESCAPE) {
+            return orig ? CallWindowProcA(orig, hwnd, msg, VK_ESCAPE, lp) : 0;
+        }
+        if (vk == g_opt.keys[ACT_SKIP] && vk != VK_CONTROL) {
+            return orig ? CallWindowProcA(orig, hwnd, msg, VK_CONTROL, lp) : 0;
+        }
+        if (vk == g_opt.keys[ACT_BACKLOG_UP] && vk != VK_PRIOR && vk != VK_UP) {
+            PostMessageA(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+            return 0;
+        }
+        if (vk == g_opt.keys[ACT_SCROLL_DN] && vk != VK_NEXT && vk != VK_DOWN) {
+            PostMessageA(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
+            return 0;
+        }
+        if (first_press && vk == g_opt.keys[ACT_AUTO]) {
+            if (trigger_mini_button_by_id(hwnd, 6)) return 0;
+        }
+        if (first_press && vk == g_opt.keys[ACT_HIDE_BOX]) {
+            if (trigger_mini_button_by_id(hwnd, 2)) return 0;
+        }
+        if (first_press && vk == g_opt.keys[ACT_QSAVE]) {
+            if (trigger_mini_button_by_id(hwnd, 3)) return 0;
+        }
+        if (first_press && vk == g_opt.keys[ACT_QLOAD]) {
+            if (trigger_mini_button_by_id(hwnd, 4)) return 0;
+        }
+    }
+
+    if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) return 0;
+        WORD vk = (WORD)wp;
+        if (vk == g_opt.keys[ACT_ADVANCE] && vk != VK_RETURN && vk != VK_SPACE) {
+            return orig ? CallWindowProcA(orig, hwnd, msg, VK_RETURN, lp) : 0;
+        }
+        if (vk == g_opt.keys[ACT_CANCEL] && vk != VK_ESCAPE) {
+            return orig ? CallWindowProcA(orig, hwnd, msg, VK_ESCAPE, lp) : 0;
+        }
+        if (vk == g_opt.keys[ACT_SKIP] && vk != VK_CONTROL) {
+            return orig ? CallWindowProcA(orig, hwnd, msg, VK_CONTROL, lp) : 0;
+        }
+    }
+
+    if (msg == WM_NCDESTROY) {
+        if (orig) {
+            SetWindowLongA(hwnd, GWL_WNDPROC, (LONG)(intptr_t)orig);
+            g_orig_wndproc = NULL;
+        }
+    }
+
+    return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+/* =========================================================================
+ * XInput Controller Support & Focus/Capture Watcher Thread
+ * ========================================================================= */
 typedef struct {
     int id;
     int x1, y1, x2, y2;
@@ -60,7 +1860,6 @@ typedef struct {
     int raw_idx;
 } NavBtn;
 
-/* Minimal XInput definitions */
 #define XINPUT_GAMEPAD_DPAD_UP        0x0001
 #define XINPUT_GAMEPAD_DPAD_DOWN      0x0002
 #define XINPUT_GAMEPAD_DPAD_LEFT      0x0004
@@ -95,47 +1894,8 @@ typedef struct {
 
 typedef DWORD (WINAPI *PFN_XInputGetState)(DWORD dwUserIndex, MGQ_XINPUT_STATE *pState);
 
-static volatile LONG g_initialized = 0;
-static volatile LONG g_stop = 0;
-static volatile LONG g_hide_cursor = 0;
-static volatile LONG g_synth_cx = -10000;
-static volatile LONG g_synth_cy = -10000;
-static volatile LONG g_synth_tick = 0;
-static WNDPROC g_orig_wndproc = NULL;
-static HWND g_main_hwnd = NULL;
-static HANDLE g_thread = NULL;
-
-/* Lightweight subclass on the game's main window to auto-hide cursor during gamepad navigation */
-static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    WNDPROC orig = g_orig_wndproc;
-    if (msg == WM_SETCURSOR) {
-        if (LOWORD(lp) == HTCLIENT && InterlockedCompareExchange(&g_hide_cursor, 0, 0) != 0) {
-            SetCursor(NULL);
-            return TRUE;
-        }
-    } else if (msg == WM_MOUSEMOVE) {
-        if (InterlockedCompareExchange(&g_hide_cursor, 0, 0) != 0) {
-            DWORD age = GetTickCount() - (DWORD)InterlockedCompareExchange(&g_synth_tick, 0, 0);
-            int mx = (int)(short)LOWORD(lp);
-            int my = (int)(short)HIWORD(lp);
-            int sx = (int)InterlockedCompareExchange(&g_synth_cx, 0, 0);
-            int sy = (int)InterlockedCompareExchange(&g_synth_cy, 0, 0);
-            if (age > 60u && (iabs32(mx - sx) > 6 || iabs32(my - sy) > 6)) {
-                /* Real physical mouse movement detected — restore visible cursor immediately */
-                InterlockedExchange(&g_hide_cursor, 0);
-                PostMessageA(hwnd, WM_SETCURSOR, (WPARAM)hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
-            }
-        }
-    } else if (msg == WM_NCDESTROY) {
-        if (orig) {
-            SetWindowLongA(hwnd, GWL_WNDPROC, (LONG)(intptr_t)orig);
-            g_orig_wndproc = NULL;
-        }
-    }
-    return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
-}
-
 static void set_cursor_hidden(HWND main_hwnd, BOOL hide) {
+    if (!g_opt.auto_hide_cursor) hide = FALSE;
     LONG want = hide ? 1 : 0;
     if (InterlockedExchange(&g_hide_cursor, want) != want) {
         PostMessageA(main_hwnd, WM_SETCURSOR, (WPARAM)main_hwnd, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
@@ -204,7 +1964,8 @@ static void send_mouse_wheel(int delta) {
 static BOOL cursor_targets_game(HWND main_hwnd, DWORD my_pid) {
     POINT pt;
     RECT rc;
-    if (!GetCursorPos(&pt) || !GetClientRect(main_hwnd, &rc)) return FALSE;
+    PFN_GetCursorPos pGetCP = g_orig_getcursorpos ? g_orig_getcursorpos : GetCursorPos;
+    if (!pGetCP(&pt) || !GetClientRect(main_hwnd, &rc)) return FALSE;
     POINT tl = { rc.left, rc.top };
     POINT br = { rc.right, rc.bottom };
     ClientToScreen(main_hwnd, &tl);
@@ -217,19 +1978,9 @@ static BOOL cursor_targets_game(HWND main_hwnd, DWORD my_pid) {
     return (under_pid == my_pid);
 }
 
-/* Convert 800x600 NScripter coordinates -> screen coordinates and highlight hovered sprite */
 static void move_cursor_game_xy(HWND main_hwnd, int gx, int gy, BOOL hide_cursor) {
-    RECT rc;
-    if (!GetClientRect(main_hwnd, &rc)) return;
-    int cw = rc.right - rc.left;
-    int ch = rc.bottom - rc.top;
-    if (cw <= 0 || ch <= 0) return;
-    if (gx < 0) gx = 0;
-    if (gx > 799) gx = 799;
-    if (gy < 0) gy = 0;
-    if (gy > 599) gy = 599;
-    int cx = rc.left + (gx * cw) / 800;
-    int cy = rc.top  + (gy * ch) / 600;
+    int cx = 0, cy = 0;
+    game_to_client_xy(main_hwnd, gx, gy, &cx, &cy);
     InterlockedExchange(&g_synth_cx, (LONG)cx);
     InterlockedExchange(&g_synth_cy, (LONG)cy);
     InterlockedExchange(&g_synth_tick, (LONG)GetTickCount());
@@ -242,14 +1993,10 @@ static void move_cursor_game_xy(HWND main_hwnd, int gx, int gy, BOOL hide_cursor
 
 static BOOL get_cursor_game_xy(HWND main_hwnd, int *out_gx, int *out_gy) {
     POINT pt;
-    RECT rc;
-    if (!GetCursorPos(&pt) || !GetClientRect(main_hwnd, &rc)) return FALSE;
-    int cw = rc.right - rc.left;
-    int ch = rc.bottom - rc.top;
-    if (cw <= 0 || ch <= 0) return FALSE;
+    PFN_GetCursorPos pGetCP = g_orig_getcursorpos ? g_orig_getcursorpos : GetCursorPos;
+    if (!pGetCP(&pt)) return FALSE;
     ScreenToClient(main_hwnd, &pt);
-    *out_gx = (pt.x * 800) / cw;
-    *out_gy = (pt.y * 600) / ch;
+    client_to_game_xy(main_hwnd, pt.x, pt.y, out_gx, out_gy);
     return TRUE;
 }
 
@@ -263,13 +2010,10 @@ static void click_game_xy(HWND main_hwnd, DWORD my_pid, int gx, int gy) {
     }
 }
 
-/* Advance dialogue reliably in textbtnwait, mid-typing fast-forward, click waits, or hidden-window mode */
 static void advance_dialogue(HWND main_hwnd, DWORD my_pid) {
     click_game_xy(main_hwnd, my_pid, SAFE_DIALOGUE_X, SAFE_DIALOGUE_Y);
 }
 
-/* Snapshot active navigable buttons from NScripter's BSS button arrays.
- * Returns -1 if the main thread mutated the button table concurrently (caller retries next tick). */
 static int collect_buttons(NavBtn *out, int max_out, DWORD *out_sig, BOOL *out_is_saveload) {
     int raw_count = *NS_BTN_COUNT_PTR;
     if (raw_count < 0 || raw_count > 512) return -1;
@@ -293,20 +2037,15 @@ static int collect_buttons(NavBtn *out, int max_out, DWORD *out_sig, BOOL *out_i
 
         if (id >= 301 && id <= 400) has_slot = TRUE;
         if (id == 203 || id == 204) has_scroll = TRUE;
-
-        /* Skip invisible right-edge scrollbar hit strips (btn 0..100 at x >= 735, any height) */
         if (x1 >= 735 && w <= 70 && id >= 0 && id <= 100) continue;
 
-        /* Deduplicate identical button IDs (keep latest) */
         int slot = n;
         for (int j = 0; j < n; j++) {
             if (out[j].id == id) { slot = j; break; }
         }
         out[slot].id = id;
-        out[slot].x1 = x1;
-        out[slot].y1 = y1;
-        out[slot].x2 = x2;
-        out[slot].y2 = y2;
+        out[slot].x1 = x1; out[slot].y1 = y1;
+        out[slot].x2 = x2; out[slot].y2 = y2;
         out[slot].cx = (x1 + x2) / 2;
         out[slot].cy = (y1 + y2) / 2;
         out[slot].raw_idx = i;
@@ -317,7 +2056,6 @@ static int collect_buttons(NavBtn *out, int max_out, DWORD *out_sig, BOOL *out_i
         sig = (sig ^ ((((DWORD)x2) << 16) | ((DWORD)y2 & 0xFFFFu))) * 16777619u;
     }
 
-    /* Re-verify count AND every captured entry to catch in-place mutations */
     if (*NS_BTN_COUNT_PTR != raw_count) return -1;
     for (int j = 0; j < n; j++) {
         int i = out[j].raw_idx;
@@ -334,17 +2072,13 @@ static int collect_buttons(NavBtn *out, int max_out, DWORD *out_sig, BOOL *out_i
 }
 
 static int find_btn_by_id(const NavBtn *btns, int n, int id) {
-    for (int i = 0; i < n; i++) {
-        if (btns[i].id == id) return i;
-    }
+    for (int i = 0; i < n; i++) if (btns[i].id == id) return i;
     return -1;
 }
 
 static int find_btn_at_xy(const NavBtn *btns, int n, int gx, int gy) {
     for (int i = 0; i < n; i++) {
-        if (gx >= btns[i].x1 && gx <= btns[i].x2 && gy >= btns[i].y1 && gy <= btns[i].y2) {
-            return i;
-        }
+        if (gx >= btns[i].x1 && gx <= btns[i].x2 && gy >= btns[i].y1 && gy <= btns[i].y2) return i;
     }
     return -1;
 }
@@ -362,7 +2096,6 @@ static int pick_default_btn(const NavBtn *btns, int n, BOOL is_saveload) {
     return (best >= 0) ? best : 0;
 }
 
-/* 2D directional focus navigation with alignment preference and clean wrap-around */
 static int navigate_dir(const NavBtn *btns, int n, int cur, int dx, int dy, BOOL is_saveload, int *out_scroll) {
     *out_scroll = 0;
     if (n <= 0) return -1;
@@ -370,8 +2103,6 @@ static int navigate_dir(const NavBtn *btns, int n, int cur, int dx, int dy, BOOL
 
     int cx = btns[cur].cx;
     int cy = btns[cur].cy;
-
-    /* On Save/Load screen, prefer staying within slot column (301..400) for Up/Down */
     BOOL cur_is_slot = is_saveload && (btns[cur].id >= 301 && btns[cur].id <= 400);
 
     int best = -1;
@@ -379,29 +2110,21 @@ static int navigate_dir(const NavBtn *btns, int n, int cur, int dx, int dy, BOOL
     for (int i = 0; i < n; i++) {
         if (i == cur) continue;
         if (cur_is_slot && dy != 0 && !(btns[i].id >= 301 && btns[i].id <= 400)) continue;
-
         int p = (btns[i].cx - cx) * dx + (btns[i].cy - cy) * dy;
         int c = iabs32((btns[i].cx - cx) * dy - (btns[i].cy - cy) * dx);
         if (p <= 6) continue;
-
         int score = p + c * 3;
         if (dx != 0 && c > 60) score += 200;
         if (dy != 0 && c > 120) score += 200;
-        if (score < best_score) {
-            best_score = score;
-            best = i;
-        }
+        if (score < best_score) { best_score = score; best = i; }
     }
-
     if (best >= 0) return best;
 
-    /* On Save/Load slots, pressing Up past Slot 1 or Down past Slot 5 auto-scrolls the list! */
     if (cur_is_slot && dy != 0) {
         *out_scroll = (dy < 0) ? WHEEL_DELTA : -WHEEL_DELTA;
         return cur;
     }
 
-    /* Wrap-around along primary axis (prefer same column/row) */
     int wrap = -1;
     int wrap_score = 0x7FFFFFFF;
     for (int i = 0; i < n; i++) {
@@ -411,30 +2134,17 @@ static int navigate_dir(const NavBtn *btns, int n, int cur, int dx, int dy, BOOL
         if (p >= -6) continue;
         int score = p + c * 4;
         if (dx != 0 && c > 80) continue;
-        if (score < wrap_score) {
-            wrap_score = score;
-            wrap = i;
-        }
+        if (score < wrap_score) { wrap_score = score; wrap = i; }
     }
     return (wrap >= 0) ? wrap : cur;
 }
 
-typedef struct {
-    BOOL  held;
-    DWORD next_tick;
-} RepeatState;
+typedef struct { BOOL held; DWORD next_tick; } RepeatState;
 
 static BOOL poll_repeat(RepeatState *rs, BOOL pressed, DWORD now, DWORD delay_ms, DWORD repeat_ms) {
     if (pressed) {
-        if (!rs->held) {
-            rs->held = TRUE;
-            rs->next_tick = now + delay_ms;
-            return TRUE;
-        }
-        if ((LONG)(now - rs->next_tick) >= 0) {
-            rs->next_tick = now + repeat_ms;
-            return TRUE;
-        }
+        if (!rs->held) { rs->held = TRUE; rs->next_tick = now + delay_ms; return TRUE; }
+        if ((LONG)(now - rs->next_tick) >= 0) { rs->next_tick = now + repeat_ms; return TRUE; }
     } else {
         rs->held = FALSE;
     }
@@ -444,8 +2154,6 @@ static BOOL poll_repeat(RepeatState *rs, BOOL pressed, DWORD now, DWORD delay_ms
 static DWORD WINAPI pad_thread_proc(LPVOID param) {
     (void)param;
     PFN_XInputGetState pGetState = load_xinput();
-    if (!pGetState) return 0;
-
     DWORD my_pid = GetCurrentProcessId();
     int active_slot = -1;
     WORD prev_btns = 0;
@@ -473,38 +2181,48 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
     static NavBtn nav[MAX_NAV_BTNS];
 
     while (!g_stop && IsWindow(g_main_hwnd)) {
+        DWORD now = GetTickCount();
+
+        /* Key-capture timeout check */
+        if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0 && (LONG)(now - g_capture_deadline) >= 0) {
+            InterlockedExchange(&g_capturing_key, 0);
+            PostMessageA(g_main_hwnd, WM_MGQ_REDRAW, 0, 0);
+        }
+
+        /* Focus check for Mute When Unfocused */
+        HWND fg = GetForegroundWindow();
+        DWORD fg_pid = 0;
+        if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+        BOOL app_focused = (fg && fg_pid == my_pid);
+        LONG want_unfocus_mute = (g_opt.mute_unfocused && !app_focused) ? 1 : 0;
+        if (InterlockedExchange(&g_unfocused_muted, want_unfocus_mute) != want_unfocus_mute) {
+            PostMessageA(g_main_hwnd, WM_MGQ_APPLY_AUDIO, 0, 0);
+        }
+
+        if (!pGetState) {
+            Sleep(50);
+            continue;
+        }
+
         MGQ_XINPUT_STATE st;
         BOOL connected = FALSE;
-
         if (active_slot >= 0) {
-            if (pGetState((DWORD)active_slot, &st) == ERROR_SUCCESS) {
-                connected = TRUE;
-            } else {
-                active_slot = -1;
-            }
+            if (pGetState((DWORD)active_slot, &st) == ERROR_SUCCESS) connected = TRUE;
+            else active_slot = -1;
         }
         if (!connected) {
             for (int i = 0; i < 4; i++) {
-                if (pGetState((DWORD)i, &st) == ERROR_SUCCESS) {
-                    active_slot = i;
-                    connected = TRUE;
-                    break;
-                }
+                if (pGetState((DWORD)i, &st) == ERROR_SUCCESS) { active_slot = i; connected = TRUE; break; }
             }
         }
 
         if (!connected) {
             if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
             set_cursor_hidden(g_main_hwnd, FALSE);
-            prev_btns = 0;
-            suppress_btns = 0;
-            suppress_ls = 0;
-            suppress_lt = FALSE;
-            suppress_rt = FALSE;
-            was_focused = FALSE;
-            was_in_dialog = FALSE;
-            was_in_textwait = FALSE;
-            Sleep(250);
+            prev_btns = 0; suppress_btns = 0; suppress_ls = 0;
+            suppress_lt = FALSE; suppress_rt = FALSE;
+            was_focused = FALSE; was_in_dialog = FALSE; was_in_textwait = FALSE;
+            Sleep(120);
             continue;
         }
 
@@ -521,10 +2239,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             }
         }
 
-        HWND fg = GetForegroundWindow();
-        DWORD fg_pid = 0;
-        if (fg) GetWindowThreadProcessId(fg, &fg_pid);
-        if (!fg || fg_pid != my_pid) {
+        if (!app_focused) {
             if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
             set_cursor_hidden(g_main_hwnd, FALSE);
             was_focused = FALSE;
@@ -534,19 +2249,14 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         }
 
         BOOL in_dialog = (fg != g_main_hwnd);
-
-        /* Suppress held buttons, analog Left Stick, and RT across focus/dialog transitions until released */
         if (!was_focused || in_dialog != was_in_dialog) {
             if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
             if (in_dialog) set_cursor_hidden(g_main_hwnd, FALSE);
-            suppress_btns = raw_btns;
-            suppress_ls = raw_ls;
-            suppress_lt = raw_lt;
-            suppress_rt = raw_rt;
+            suppress_btns = raw_btns; suppress_ls = raw_ls;
+            suppress_lt = raw_lt; suppress_rt = raw_rt;
             rs_up.held = rs_dn.held = rs_lt.held = rs_rt.held = FALSE;
             rs_pgup.held = rs_pgdn.held = FALSE;
-            was_focused = TRUE;
-            was_in_dialog = in_dialog;
+            was_focused = TRUE; was_in_dialog = in_dialog;
             prev_btns = raw_btns;
             Sleep(16);
             continue;
@@ -562,16 +2272,43 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         WORD newly_pressed = (WORD)(btns & ~prev_btns);
         BOOL lt_held = raw_lt && !suppress_lt;
         BOOL rt_now = raw_rt && !suppress_rt;
-        DWORD now = GetTickCount();
 
-        /* Combine D-Pad + Left Stick into crisp 4-way digital navigation directions */
+        /* Apply Xbox vs Nintendo A/B confirm/cancel layout */
+        WORD btn_confirm = g_opt.pad_layout ? XINPUT_GAMEPAD_B : XINPUT_GAMEPAD_A;
+        WORD btn_cancel  = g_opt.pad_layout ? XINPUT_GAMEPAD_A : XINPUT_GAMEPAD_B;
+
         BOOL dir_up = poll_repeat(&rs_up, ((btns & XINPUT_GAMEPAD_DPAD_UP) != 0)    || ((ls_dirs & 0x01) != 0), now, 240, 90);
         BOOL dir_dn = poll_repeat(&rs_dn, ((btns & XINPUT_GAMEPAD_DPAD_DOWN) != 0)  || ((ls_dirs & 0x02) != 0), now, 240, 90);
         BOOL dir_lt = poll_repeat(&rs_lt, ((btns & XINPUT_GAMEPAD_DPAD_LEFT) != 0)  || ((ls_dirs & 0x04) != 0), now, 240, 90);
         BOOL dir_rt = poll_repeat(&rs_rt, ((btns & XINPUT_GAMEPAD_DPAD_RIGHT) != 0) || ((ls_dirs & 0x08) != 0), now, 240, 90);
 
+        /* LB + RB chord toggles in-game Options Overlay anytime on main window */
+        if (!in_dialog &&
+            (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) && (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) &&
+            (newly_pressed & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER))) {
+            PostMessageA(g_main_hwnd, WM_MGQ_TOGGLE_MENU, 0, 0);
+            prev_btns = btns;
+            Sleep(16);
+            continue;
+        }
+
+        /* When Options Overlay is open, route gamepad cleanly to overlay */
+        if (!in_dialog && InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
+            if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
+            if (dir_up) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_UP, 0);
+            if (dir_dn) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_DOWN, 0);
+            if (dir_lt) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_LEFT, 0);
+            if (dir_rt) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_RIGHT, 0);
+            if (newly_pressed & btn_confirm) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_OK, 0);
+            if (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_START)) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_CANCEL, 0);
+            if (newly_pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_PREVTAB, 0);
+            if (newly_pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_NEXTTAB, 0);
+            prev_btns = btns;
+            Sleep(16);
+            continue;
+        }
+
         if (in_dialog) {
-            /* Optional Win32 dialog handling (e.g. Desktop "Set Comment" Input box) */
             if (dir_up) tap_key(VK_UP);
             if (dir_dn) tap_key(VK_DOWN);
             if (dir_lt) tap_key(VK_LEFT);
@@ -579,46 +2316,34 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
 
             HWND hNo = GetDlgItem(fg, IDNO);
             HWND hInputOk = GetDlgItem(fg, 1000);
-            if (newly_pressed & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X)) {
-                if (hInputOk) {
-                    PostMessageA(fg, WM_COMMAND, MAKEWPARAM(1000, BN_CLICKED), (LPARAM)hInputOk);
-                } else {
-                    tap_key(VK_RETURN);
-                }
+            if (newly_pressed & (btn_confirm | XINPUT_GAMEPAD_X)) {
+                if (hInputOk) PostMessageA(fg, WM_COMMAND, MAKEWPARAM(1000, BN_CLICKED), (LPARAM)hInputOk);
+                else tap_key(VK_RETURN);
             }
-            if (newly_pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)) {
-                if (hNo) {
-                    PostMessageA(fg, WM_COMMAND, MAKEWPARAM(IDNO, BN_CLICKED), (LPARAM)hNo);
-                } else if (hInputOk) {
-                    PostMessageA(fg, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
-                } else {
-                    tap_key(VK_ESCAPE);
-                }
+            if (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_START)) {
+                if (hNo) PostMessageA(fg, WM_COMMAND, MAKEWPARAM(IDNO, BN_CLICKED), (LPARAM)hNo);
+                else if (hInputOk) PostMessageA(fg, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
+                else tap_key(VK_ESCAPE);
             }
             prev_btns = btns;
             Sleep(16);
             continue;
         }
 
-        /* Read NScripter's live UI mode & active button table */
         BOOL in_textwait = (*NS_IN_TEXTWAIT != 0);
         DWORD sig = 0;
         BOOL is_saveload = FALSE;
         int nav_count = collect_buttons(nav, MAX_NAV_BTNS, &sig, &is_saveload);
         if (nav_count < 0) {
-            /* Main thread is mid-update of button table; reset stability and retry on next 16ms tick */
             stable_ticks = 0;
             prev_btns = btns;
             Sleep(16);
             continue;
         }
 
-        /* When entering dialogue mode from a menu, park cursor safely off mini-buttons */
         if (in_textwait && !was_in_textwait) {
             dialogue_mini_active = FALSE;
-            if (!using_free_cursor) {
-                move_cursor_game_xy(g_main_hwnd, SAFE_DIALOGUE_X, SAFE_DIALOGUE_Y, TRUE);
-            }
+            if (!using_free_cursor) move_cursor_game_xy(g_main_hwnd, SAFE_DIALOGUE_X, SAFE_DIALOGUE_Y, TRUE);
         }
         was_in_textwait = in_textwait;
 
@@ -634,7 +2359,6 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             stable_ticks++;
         }
 
-        /* Auto-focus primary button when a new menu opens; keep scrolled row on Save/Load scroll */
         if (autofocus_pending && stable_ticks >= 2 && !in_textwait && nav_count > 0 && !using_free_cursor) {
             autofocus_pending = FALSE;
             int gx = 0, gy = 0;
@@ -652,7 +2376,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             }
         }
 
-        /* Right Stick -> Free analog mouse cursor anytime (shows cursor; hold LT for 0.35x precision) */
+        /* Right Stick -> Free analog mouse cursor anytime */
         {
             float rx = (float)st.Gamepad.sThumbRX;
             float ry = (float)st.Gamepad.sThumbRY;
@@ -662,7 +2386,8 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 set_cursor_hidden(g_main_hwnd, FALSE);
                 float norm = (mag - (float)STICK_MOUSE_DEADZONE) / (32767.0f - (float)STICK_MOUSE_DEADZONE);
                 if (norm > 1.0f) norm = 1.0f;
-                float speed = lt_held ? 4.5f : 13.0f;
+                float mult = STICK_SPEED_MULT[clamp_i(g_opt.stick_speed, 0, 3)];
+                float speed = (lt_held ? 4.5f : 13.0f) * mult;
                 float curve = norm * norm * speed;
                 accum_x += (rx / mag) * curve;
                 accum_y -= (ry / mag) * curve;
@@ -672,9 +2397,9 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     accum_x -= (float)dx;
                     accum_y -= (float)dy;
                     POINT pt;
-                    if (GetCursorPos(&pt)) {
-                        pt.x += dx;
-                        pt.y += dy;
+                    PFN_GetCursorPos pGetCP = g_orig_getcursorpos ? g_orig_getcursorpos : GetCursorPos;
+                    if (pGetCP(&pt)) {
+                        pt.x += dx; pt.y += dy;
                         RECT rc;
                         if (GetClientRect(g_main_hwnd, &rc)) {
                             POINT tl = { rc.left, rc.top };
@@ -690,40 +2415,28 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     }
                 }
             } else {
-                accum_x = 0.0f;
-                accum_y = 0.0f;
+                accum_x = 0.0f; accum_y = 0.0f;
             }
         }
 
         if (in_textwait) {
-            /* ===== DIALOGUE MODE ===== */
-            /* 1-chord Quick-Save (LT + A) & Quick-Load (LT + B or LT + X) directly from dialogue! */
-            if (lt_held && (newly_pressed & XINPUT_GAMEPAD_A)) {
-                dialogue_mini_active = FALSE;
-                using_free_cursor = FALSE;
-                int s_idx = find_btn_by_id(nav, nav_count, 3); /* SAVE mini-button */
+            if (g_opt.qsave_chord && lt_held && (newly_pressed & btn_confirm)) {
+                dialogue_mini_active = FALSE; using_free_cursor = FALSE;
+                int s_idx = find_btn_by_id(nav, nav_count, 3);
                 if (s_idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[s_idx].cx, nav[s_idx].cy);
                 else tap_key(VK_ESCAPE);
-                prev_btns = btns;
-                Sleep(16);
-                continue;
+                prev_btns = btns; Sleep(16); continue;
             }
-            if (lt_held && (newly_pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_X))) {
-                /* Require SAVE (ID 3) alongside LOAD (ID 4) so Monsterpedia/Lab RETURN (ID 4 alone) is never triggered! */
+            if (g_opt.qsave_chord && lt_held && (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_X))) {
                 int s_idx = find_btn_by_id(nav, nav_count, 3);
                 int l_idx = find_btn_by_id(nav, nav_count, 4);
                 if (s_idx >= 0 && l_idx >= 0) {
-                    dialogue_mini_active = FALSE;
-                    using_free_cursor = FALSE;
+                    dialogue_mini_active = FALSE; using_free_cursor = FALSE;
                     click_game_xy(g_main_hwnd, my_pid, nav[l_idx].cx, nav[l_idx].cy);
-                    prev_btns = btns;
-                    Sleep(16);
-                    continue;
+                    prev_btns = btns; Sleep(16); continue;
                 }
             }
-
             if (dir_lt || dir_rt) {
-                /* Snap across dialogue mini-buttons (WINDOW / SKIP / AUTO / SAVE / LOAD) */
                 using_free_cursor = FALSE;
                 if (nav_count > 0) {
                     int cur = dialogue_mini_active ? find_btn_by_id(nav, nav_count, focused_id) : -1;
@@ -741,20 +2454,15 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             if (dir_up) {
                 dialogue_mini_active = FALSE;
                 set_cursor_hidden(g_main_hwnd, TRUE);
-                send_mouse_wheel(WHEEL_DELTA); /* Open Backlog */
+                send_mouse_wheel(WHEEL_DELTA);
             }
             if (dir_dn) {
-                dialogue_mini_active = FALSE;
-                using_free_cursor = FALSE;
+                dialogue_mini_active = FALSE; using_free_cursor = FALSE;
                 advance_dialogue(g_main_hwnd, my_pid);
             }
-
-            /* A -> Click focused mini-button if selected via Left/Right, else advance dialogue cleanly! */
-            if (newly_pressed & XINPUT_GAMEPAD_A) {
+            if (newly_pressed & btn_confirm) {
                 if (using_free_cursor && cursor_targets_game(g_main_hwnd, my_pid)) {
-                    send_mouse_btn(MOUSEEVENTF_LEFTDOWN);
-                    Sleep(28);
-                    send_mouse_btn(MOUSEEVENTF_LEFTUP);
+                    send_mouse_btn(MOUSEEVENTF_LEFTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_LEFTUP);
                 } else if (dialogue_mini_active) {
                     int idx = find_btn_by_id(nav, nav_count, focused_id);
                     if (idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[idx].cx, nav[idx].cy);
@@ -765,32 +2473,30 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 }
             }
             if (newly_pressed & XINPUT_GAMEPAD_X) {
-                dialogue_mini_active = FALSE;
-                using_free_cursor = FALSE;
+                dialogue_mini_active = FALSE; using_free_cursor = FALSE;
                 advance_dialogue(g_main_hwnd, my_pid);
             }
-            if (newly_pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)) {
+            if (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_START)) {
                 dialogue_mini_active = FALSE;
                 set_cursor_hidden(g_main_hwnd, TRUE);
-                tap_key(VK_ESCAPE); /* Open System Menu */
+                tap_key(VK_ESCAPE);
             }
             if (newly_pressed & XINPUT_GAMEPAD_Y) {
                 dialogue_mini_active = FALSE;
                 set_cursor_hidden(g_main_hwnd, TRUE);
-                send_mouse_wheel(WHEEL_DELTA); /* Open Backlog */
+                send_mouse_wheel(WHEEL_DELTA);
             }
             if (newly_pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) {
-                int w_idx = find_btn_by_id(nav, nav_count, 2); /* WINDOW (hide box) */
+                int w_idx = find_btn_by_id(nav, nav_count, 2);
                 if (w_idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[w_idx].cx, nav[w_idx].cy);
                 else tap_key(VK_PRIOR);
             }
             if (newly_pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) {
-                int a_idx = find_btn_by_id(nav, nav_count, 6); /* AUTO mode */
+                int a_idx = find_btn_by_id(nav, nav_count, 6);
                 if (a_idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[a_idx].cx, nav[a_idx].cy);
                 else tap_key(VK_NEXT);
             }
         } else if (nav_count > 0) {
-            /* ===== MENU / CHOICE / BATTLE / TOWN / WORLD MAP / SAVE-LOAD MODE ===== */
             if (dir_up || dir_dn || dir_lt || dir_rt) {
                 using_free_cursor = FALSE;
                 int dx = dir_rt ? 1 : (dir_lt ? -1 : 0);
@@ -798,9 +2504,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 int cur = find_btn_by_id(nav, nav_count, focused_id);
                 if (cur < 0) {
                     int gx = 0, gy = 0;
-                    if (get_cursor_game_xy(g_main_hwnd, &gx, &gy)) {
-                        cur = find_btn_at_xy(nav, nav_count, gx, gy);
-                    }
+                    if (get_cursor_game_xy(g_main_hwnd, &gx, &gy)) cur = find_btn_at_xy(nav, nav_count, gx, gy);
                 }
                 int scroll = 0;
                 int nxt = navigate_dir(nav, nav_count, cur, dx, dy, is_saveload, &scroll);
@@ -812,13 +2516,10 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     move_cursor_game_xy(g_main_hwnd, nav[nxt].cx, nav[nxt].cy, TRUE);
                 }
             }
-
-            if ((newly_pressed & XINPUT_GAMEPAD_A) && stable_ticks >= 2) {
+            if ((newly_pressed & btn_confirm) && stable_ticks >= 2) {
                 if (using_free_cursor) {
                     if (cursor_targets_game(g_main_hwnd, my_pid)) {
-                        send_mouse_btn(MOUSEEVENTF_LEFTDOWN);
-                        Sleep(28);
-                        send_mouse_btn(MOUSEEVENTF_LEFTUP);
+                        send_mouse_btn(MOUSEEVENTF_LEFTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_LEFTUP);
                     }
                 } else {
                     int cur = find_btn_by_id(nav, nav_count, focused_id);
@@ -829,15 +2530,11 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     }
                 }
             }
-            if (newly_pressed & XINPUT_GAMEPAD_X) {
-                tap_key(VK_RETURN);
-            }
-            if (newly_pressed & XINPUT_GAMEPAD_B) {
+            if (newly_pressed & XINPUT_GAMEPAD_X) tap_key(VK_RETURN);
+            if (newly_pressed & btn_cancel) {
                 set_cursor_hidden(g_main_hwnd, TRUE);
                 if (cursor_targets_game(g_main_hwnd, my_pid)) {
-                    send_mouse_btn(MOUSEEVENTF_RIGHTDOWN);
-                    Sleep(28);
-                    send_mouse_btn(MOUSEEVENTF_RIGHTUP);
+                    send_mouse_btn(MOUSEEVENTF_RIGHTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_RIGHTUP);
                 } else {
                     tap_key(VK_ESCAPE);
                 }
@@ -846,78 +2543,86 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 set_cursor_hidden(g_main_hwnd, TRUE);
                 tap_key(VK_ESCAPE);
             }
-            if (newly_pressed & XINPUT_GAMEPAD_Y) {
-                send_mouse_wheel(WHEEL_DELTA);
-            }
-            if (poll_repeat(&rs_pgup, (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90)) {
-                tap_key(VK_PRIOR);
-            }
-            if (poll_repeat(&rs_pgdn, (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90)) {
-                tap_key(VK_NEXT);
-            }
+            if (newly_pressed & XINPUT_GAMEPAD_Y) send_mouse_wheel(WHEEL_DELTA);
+            if (poll_repeat(&rs_pgup, (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90)) tap_key(VK_PRIOR);
+            if (poll_repeat(&rs_pgdn, (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90)) tap_key(VK_NEXT);
         } else {
-            /* ===== NO BUTTONS ACTIVE (Mid-typing text / Backlog scroll / Hidden text window / Cutscene click-wait) ===== */
             if (dir_up) send_mouse_wheel(WHEEL_DELTA);
             if (dir_dn) send_mouse_wheel(-WHEEL_DELTA);
-            if (newly_pressed & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_X)) {
+            if (newly_pressed & (btn_confirm | XINPUT_GAMEPAD_X)) {
                 if (using_free_cursor && cursor_targets_game(g_main_hwnd, my_pid)) {
-                    send_mouse_btn(MOUSEEVENTF_LEFTDOWN);
-                    Sleep(28);
-                    send_mouse_btn(MOUSEEVENTF_LEFTUP);
+                    send_mouse_btn(MOUSEEVENTF_LEFTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_LEFTUP);
                 } else {
                     advance_dialogue(g_main_hwnd, my_pid);
                 }
             }
-            if (newly_pressed & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_START)) {
+            if (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_START)) {
                 set_cursor_hidden(g_main_hwnd, TRUE);
                 if (cursor_targets_game(g_main_hwnd, my_pid)) {
-                    send_mouse_btn(MOUSEEVENTF_RIGHTDOWN);
-                    Sleep(28);
-                    send_mouse_btn(MOUSEEVENTF_RIGHTUP);
+                    send_mouse_btn(MOUSEEVENTF_RIGHTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_RIGHTUP);
                 } else {
                     tap_key(VK_ESCAPE);
                 }
             }
-            if (poll_repeat(&rs_pgup, (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90)) {
-                tap_key(VK_PRIOR);
-            }
-            if (poll_repeat(&rs_pgdn, (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90)) {
-                tap_key(VK_NEXT);
-            }
+            if (poll_repeat(&rs_pgup, (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90)) tap_key(VK_PRIOR);
+            if (poll_repeat(&rs_pgdn, (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90)) tap_key(VK_NEXT);
         }
 
-        /* Global controls (main game window): RT -> Hold Ctrl fast-skip; Back/View -> Alt+Enter fullscreen */
-        if (rt_now && !ctrl_down) { send_key(VK_CONTROL, TRUE); ctrl_down = TRUE; }
-        else if (!rt_now && ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
+        /* Global controls: RT -> Hold Fast Skip; Back/View -> Toggle Windowed Fullscreen */
+        WORD skip_vk = g_opt.keys[ACT_SKIP];
+        if (rt_now && !ctrl_down) { send_key(skip_vk, TRUE); ctrl_down = TRUE; }
+        else if (!rt_now && ctrl_down) { send_key(skip_vk, FALSE); ctrl_down = FALSE; }
 
         if (newly_pressed & XINPUT_GAMEPAD_BACK) {
-            tap_alt_enter();
+            PostMessageA(g_main_hwnd, WM_MGQ_TOGGLE_FS, 0, 0);
         }
 
         prev_btns = btns;
-        Sleep(16); /* ~60 Hz */
+        Sleep(16);
     }
 
-    if (ctrl_down) send_key(VK_CONTROL, FALSE);
+    if (ctrl_down) send_key(g_opt.keys[ACT_SKIP], FALSE);
     return 0;
 }
 
-/* Called on the main GUI thread by mon_que.exe Hook 6 right after ShowWindow(hMainWnd) */
+/* =========================================================================
+ * DLL Entrypoint & Hook Initialization
+ * ========================================================================= */
 __declspec(dllexport) void WINAPI mgq_pad_init(HWND main_hwnd) {
     if (!main_hwnd || !IsWindow(main_hwnd)) return;
     if (InterlockedCompareExchange(&g_initialized, 1, 0) != 0) return;
 
-    /* Pin DLL in process address space so subclass proc and worker thread can never be unmapped */
     HMODULE hSelf = NULL;
     GetModuleHandleExA(
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
         (LPCSTR)(void *)mgq_pad_init,
         &hSelf);
 
+    InitializeCriticalSection(&g_audio_cs);
+    zero_mem(g_ds_bufs, sizeof(g_ds_bufs));
+
     g_main_hwnd = main_hwnd;
     g_stop = 0;
+
+    options_load();
+
+    /* Install IAT hooks for zero-flicker GDI scaling, mouse remapping, key rebinding & waveOut audio */
+    patch_ptr(IAT_BITBLT,       (void *)hook_BitBlt,          (void **)&g_orig_bitblt);
+    patch_ptr(IAT_STRETCHBLT,   (void *)hook_StretchBlt,      (void **)&g_orig_stretchblt);
+    patch_ptr(IAT_GETCURSORPOS, (void *)hook_GetCursorPos,    (void **)&g_orig_getcursorpos);
+    patch_ptr(IAT_GETASYNCKEY,  (void *)hook_GetAsyncKeyState,(void **)&g_orig_getasynckey);
+    patch_ptr(IAT_WAVEOUTWRITE, (void *)hook_waveOutWrite,    (void **)&g_orig_wave_out_write);
+
+    /* Install DirectSound COM vtable hooks for live Master / BGM / SE volume control */
+    install_dsound_hooks(main_hwnd);
+
+    /* Subclass main game window */
     WNDPROC prev = (WNDPROC)(intptr_t)SetWindowLongA(main_hwnd, GWL_WNDPROC, (LONG)(intptr_t)mgq_wndproc);
     if (prev) g_orig_wndproc = prev;
+
+    /* Apply initial display settings (resizable frame, saved resolution / borderless / fullscreen) */
+    apply_display_mode(main_hwnd, FALSE);
+
     HANDLE th = CreateThread(NULL, 0, pad_thread_proc, NULL, 0, NULL);
     if (th) g_thread = th;
 }
