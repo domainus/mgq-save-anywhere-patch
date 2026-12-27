@@ -23,9 +23,22 @@
  */
 
 #define WIN32_LEAN_AND_MEAN
+#define COBJMACROS
 #include <windows.h>
 #include <mmsystem.h>
+#include <d3d9.h>
+#include <GL/gl.h>
 #include <stdint.h>
+
+#ifndef GL_BGRA_EXT
+#define GL_BGRA_EXT 0x80E1
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+#ifndef D3DCREATE_NOWINDOWCHANGES
+#define D3DCREATE_NOWINDOWCHANGES 0x00000800L
+#endif
 
 /* =========================================================================
  * Zero-CRT memory & string helpers
@@ -33,6 +46,34 @@
 static void zero_mem(void *p, size_t n) {
     unsigned char *b = (unsigned char *)p;
     while (n--) *b++ = 0;
+}
+
+static void copy_u32(uint32_t *dst, const uint32_t *src, int n) {
+    for (int i = 0; i < n; i++) dst[i] = src[i];
+}
+
+static int next_pow2(int v) {
+    int p = 1;
+    while (p < v && p < 16384) p <<= 1;
+    return p;
+}
+
+static BOOL str_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return FALSE;
+    for (int i = 0; hay[i]; i++) {
+        int j = 0;
+        while (needle[j]) {
+            char a = hay[i + j];
+            char b = needle[j];
+            if (!a) return FALSE;
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+            j++;
+        }
+        if (!needle[j]) return TRUE;
+    }
+    return FALSE;
 }
 
 static int str_len(const char *s) {
@@ -904,9 +945,10 @@ static BOOL g_native_fs = FALSE;
 static int g_last_win_mode = 0;
 static BOOL g_bars_dirty = TRUE;
 
-/* Offscreen 800x600 mirror + DIBSection compose buffer (GUI thread only) */
+/* Offscreen 800x600 top-down DIBSection mirror + compose buffer (GUI thread only) */
 static HDC g_frame_dc = NULL;
 static HBITMAP g_frame_bmp = NULL;
+static uint32_t *g_frame_bits = NULL;
 static HDC g_comp_dc = NULL;
 static HBITMAP g_comp_bmp = NULL;
 static uint32_t *g_comp_bits = NULL;
@@ -984,6 +1026,9 @@ static void click_game_xy(HWND main_hwnd, DWORD my_pid, int gx, int gy);
 static void advance_dialogue(HWND main_hwnd, DWORD my_pid);
 static void present_to_window(HWND hwnd, HDC target_dc);
 static void apply_display_mode(HWND hwnd, BOOL force);
+static BOOL mgq_gpu_present(HWND parent, const uint32_t *bits, int cw, int ch, int ox, int oy, int ow, int oh, int smooth);
+static void mgq_gpu_hide(void);
+static void mgq_gpu_shutdown(void);
 
 /* Compute active 800x600 viewport rectangle inside hwnd's current client rect */
 static BOOL get_present_rect(HWND hwnd, int *ox, int *oy, int *ow, int *oh, int *out_cw, int *out_ch) {
@@ -1187,6 +1232,7 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
         SetWindowPos(hwnd, z_order, mx, my, mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     } else if (g_opt.display_mode == 3) {
         if (!g_native_fs) {
+            mgq_gpu_hide();
             SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SetWindowLongA(hwnd, GWL_STYLE, g_orig_style);
@@ -1212,12 +1258,479 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
 }
 
 /* =========================================================================
+ * GPU-Accelerated Scaler (Direct3D 9 / DXVK primary, OpenGL 1.2+ fallback)
+ * ========================================================================= */
+static const char MGQ_SCALER_CLASS[] = "MGQScalerWnd";
+static BOOL g_gpu_class_reg = FALSE;
+static HWND g_gpu_parent = NULL;
+static HWND g_gpu_child = NULL;
+static BOOL g_gpu_child_vis = FALSE;
+static int  g_gpu_child_w = 0;
+static int  g_gpu_child_h = 0;
+static int  g_gpu_backend = 0; /* 0=none, 1=D3D9, 2=OpenGL */
+
+static LRESULT CALLBACK mgq_scaler_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_NCHITTEST)  return HTTRANSPARENT;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static void mgq_gpu_shutdown_backends(void);
+
+static HWND mgq_gpu_ensure_child(HWND parent, int cw, int ch) {
+    if (!parent || !IsWindow(parent)) return NULL;
+    if (g_gpu_child && (g_gpu_parent != parent || !IsWindow(g_gpu_child))) {
+        mgq_gpu_shutdown_backends();
+        if (IsWindow(g_gpu_child)) DestroyWindow(g_gpu_child);
+        g_gpu_child = NULL;
+        g_gpu_parent = NULL;
+        g_gpu_child_vis = FALSE;
+        g_gpu_child_w = g_gpu_child_h = 0;
+    }
+    if (!g_gpu_class_reg) {
+        WNDCLASSA wc;
+        zero_mem(&wc, sizeof(wc));
+        wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = mgq_scaler_wndproc;
+        wc.hInstance = GetModuleHandleA(NULL);
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        wc.lpszClassName = MGQ_SCALER_CLASS;
+        if (RegisterClassA(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            g_gpu_class_reg = TRUE;
+        } else {
+            return NULL;
+        }
+    }
+    if (!g_gpu_child) {
+        LONG st = GetWindowLongA(parent, GWL_STYLE);
+        if ((st & WS_CLIPCHILDREN) == 0) {
+            SetWindowLongA(parent, GWL_STYLE, st | WS_CLIPCHILDREN);
+        }
+        g_gpu_child = CreateWindowExA(
+            0, MGQ_SCALER_CLASS, "",
+            WS_CHILD | WS_DISABLED,
+            0, 0, cw, ch,
+            parent, NULL, GetModuleHandleA(NULL), NULL);
+        if (!g_gpu_child) return NULL;
+        g_gpu_parent = parent;
+        g_gpu_child_vis = FALSE;
+        g_gpu_child_w = cw;
+        g_gpu_child_h = ch;
+    }
+    if (g_gpu_child_w != cw || g_gpu_child_h != ch) {
+        MoveWindow(g_gpu_child, 0, 0, cw, ch, FALSE);
+        g_gpu_child_w = cw;
+        g_gpu_child_h = ch;
+    }
+    if (!g_gpu_child_vis) {
+        ShowWindow(g_gpu_child, SW_SHOWNOACTIVATE);
+        g_gpu_child_vis = TRUE;
+    }
+    return g_gpu_child;
+}
+
+typedef IDirect3D9 *(WINAPI *PFN_Direct3DCreate9)(UINT sdk_ver);
+typedef struct { float x, y, z, rhw, u, v; } MgqQuadVertex;
+
+static HMODULE            g_d3d_mod = NULL;
+static IDirect3D9        *g_d3d = NULL;
+static IDirect3DDevice9  *g_d3d_dev = NULL;
+static IDirect3DTexture9 *g_d3d_tex = NULL;
+static BOOL               g_d3d_unavail = FALSE;
+static BOOL               g_d3d_lost = FALSE;
+static BOOL               g_d3d_npot = FALSE;
+static int                g_d3d_w = 0, g_d3d_h = 0;
+static int                g_d3d_tw = 0, g_d3d_th = 0;
+
+static void mgq_d3d_shutdown(void) {
+    if (g_d3d_tex) { IDirect3DTexture9_Release(g_d3d_tex); g_d3d_tex = NULL; }
+    if (g_d3d_dev) { IDirect3DDevice9_Release(g_d3d_dev); g_d3d_dev = NULL; }
+    if (g_d3d)     { IDirect3D9_Release(g_d3d); g_d3d = NULL; }
+    g_d3d_w = g_d3d_h = g_d3d_tw = g_d3d_th = 0;
+    g_d3d_lost = FALSE;
+}
+
+static void mgq_d3d_fill_pp(D3DPRESENT_PARAMETERS *pp, HWND hwnd, int cw, int ch) {
+    zero_mem(pp, sizeof(*pp));
+    pp->BackBufferWidth = (UINT)cw;
+    pp->BackBufferHeight = (UINT)ch;
+    pp->BackBufferFormat = D3DFMT_UNKNOWN;
+    pp->BackBufferCount = 1;
+    pp->SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp->hDeviceWindow = hwnd;
+    pp->Windowed = TRUE;
+    pp->PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+}
+
+static BOOL mgq_d3d_init(HWND hwnd, int cw, int ch) {
+    if (g_d3d_unavail) return FALSE;
+    if (!g_d3d_mod) {
+        g_d3d_mod = LoadLibraryA("d3d9.dll");
+        if (!g_d3d_mod) { g_d3d_unavail = TRUE; return FALSE; }
+    }
+    PFN_Direct3DCreate9 pCreate = (PFN_Direct3DCreate9)(void *)GetProcAddress(g_d3d_mod, "Direct3DCreate9");
+    if (!pCreate) { g_d3d_unavail = TRUE; return FALSE; }
+    g_d3d = pCreate(D3D_SDK_VERSION);
+    if (!g_d3d) { g_d3d_unavail = TRUE; return FALSE; }
+
+    D3DCAPS9 caps;
+    zero_mem(&caps, sizeof(caps));
+    if (SUCCEEDED(IDirect3D9_GetDeviceCaps(g_d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, &caps))) {
+        g_d3d_npot = ((caps.TextureCaps & D3DPTEXTURECAPS_POW2) == 0);
+    } else {
+        g_d3d_npot = FALSE;
+    }
+
+    D3DPRESENT_PARAMETERS pp;
+    mgq_d3d_fill_pp(&pp, hwnd, cw, ch);
+    DWORD flags = D3DCREATE_FPU_PRESERVE | D3DCREATE_NOWINDOWCHANGES;
+    HRESULT hr = IDirect3D9_CreateDevice(
+        g_d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
+        D3DCREATE_HARDWARE_VERTEXPROCESSING | flags, &pp, &g_d3d_dev);
+    if (FAILED(hr) || !g_d3d_dev) {
+        hr = IDirect3D9_CreateDevice(
+            g_d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING | flags, &pp, &g_d3d_dev);
+    }
+    if (FAILED(hr) || !g_d3d_dev) {
+        mgq_d3d_shutdown();
+        g_d3d_unavail = TRUE;
+        return FALSE;
+    }
+    g_d3d_w = cw; g_d3d_h = ch;
+    g_d3d_lost = FALSE;
+    return TRUE;
+}
+
+static BOOL mgq_d3d_present(HWND hwnd, const uint32_t *bits, int cw, int ch,
+                            int ox, int oy, int ow, int oh, int smooth) {
+    if (!g_d3d_dev && !mgq_d3d_init(hwnd, cw, ch)) return FALSE;
+    if (g_d3d_lost || g_d3d_w != cw || g_d3d_h != ch) {
+        if (g_d3d_lost) {
+            if (IDirect3DDevice9_TestCooperativeLevel(g_d3d_dev) == D3DERR_DEVICELOST) return TRUE;
+        }
+        if (g_d3d_tex) { IDirect3DTexture9_Release(g_d3d_tex); g_d3d_tex = NULL; }
+        g_d3d_tw = g_d3d_th = 0;
+        D3DPRESENT_PARAMETERS pp;
+        mgq_d3d_fill_pp(&pp, hwnd, cw, ch);
+        HRESULT hr = IDirect3DDevice9_Reset(g_d3d_dev, &pp);
+        if (FAILED(hr)) {
+            if (hr == D3DERR_DEVICELOST) { g_d3d_lost = TRUE; return TRUE; }
+            mgq_d3d_shutdown();
+            g_d3d_unavail = TRUE;
+            return FALSE;
+        }
+        g_d3d_w = cw; g_d3d_h = ch;
+        g_d3d_lost = FALSE;
+    }
+    if (!g_d3d_tex) {
+        int tw = g_d3d_npot ? GAME_W : next_pow2(GAME_W);
+        int th = g_d3d_npot ? GAME_H : next_pow2(GAME_H);
+        HRESULT hr = IDirect3DDevice9_CreateTexture(
+            g_d3d_dev, (UINT)tw, (UINT)th, 1,
+            D3DUSAGE_DYNAMIC, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &g_d3d_tex, NULL);
+        if (FAILED(hr) || !g_d3d_tex) {
+            mgq_d3d_shutdown();
+            g_d3d_unavail = TRUE;
+            return FALSE;
+        }
+        g_d3d_tw = tw; g_d3d_th = th;
+    }
+
+    D3DLOCKED_RECT lr;
+    if (SUCCEEDED(IDirect3DTexture9_LockRect(g_d3d_tex, 0, &lr, NULL, D3DLOCK_DISCARD))) {
+        unsigned char *dst_bytes = (unsigned char *)lr.pBits;
+        for (int y = 0; y < GAME_H; y++) {
+            uint32_t *row = (uint32_t *)(dst_bytes + (size_t)y * (size_t)lr.Pitch);
+            const uint32_t *srow = bits + (size_t)y * (size_t)GAME_W;
+            copy_u32(row, srow, GAME_W);
+            if (g_d3d_tw > GAME_W) row[GAME_W] = srow[GAME_W - 1];
+        }
+        if (g_d3d_th > GAME_H) {
+            uint32_t *pad_row = (uint32_t *)(dst_bytes + (size_t)GAME_H * (size_t)lr.Pitch);
+            const uint32_t *last_srow = bits + (size_t)(GAME_H - 1) * (size_t)GAME_W;
+            copy_u32(pad_row, last_srow, GAME_W);
+            if (g_d3d_tw > GAME_W) pad_row[GAME_W] = last_srow[GAME_W - 1];
+        }
+        IDirect3DTexture9_UnlockRect(g_d3d_tex, 0);
+    }
+
+    IDirect3DDevice9_Clear(g_d3d_dev, 0, NULL, D3DCLEAR_TARGET, 0xFF000000u, 1.0f, 0);
+    if (SUCCEEDED(IDirect3DDevice9_BeginScene(g_d3d_dev))) {
+        /* Top-down DIBSection (row 0 = top): v_top = 0.0, v_bot = GAME_H / tex_h */
+        float u1 = (float)GAME_W / (float)g_d3d_tw;
+        float v1 = (float)GAME_H / (float)g_d3d_th;
+        float x0 = (float)ox - 0.5f;
+        float y0 = (float)oy - 0.5f;
+        float x1 = (float)(ox + ow) - 0.5f;
+        float y1 = (float)(oy + oh) - 0.5f;
+        MgqQuadVertex verts[4] = {
+            { x0, y0, 0.0f, 1.0f, 0.0f, 0.0f },
+            { x1, y0, 0.0f, 1.0f, u1,   0.0f },
+            { x0, y1, 0.0f, 1.0f, 0.0f, v1   },
+            { x1, y1, 0.0f, 1.0f, u1,   v1   }
+        };
+        DWORD flt = smooth ? D3DTEXF_LINEAR : D3DTEXF_POINT;
+        IDirect3DDevice9_SetRenderState(g_d3d_dev, D3DRS_ZENABLE, FALSE);
+        IDirect3DDevice9_SetRenderState(g_d3d_dev, D3DRS_LIGHTING, FALSE);
+        IDirect3DDevice9_SetRenderState(g_d3d_dev, D3DRS_CULLMODE, D3DCULL_NONE);
+        IDirect3DDevice9_SetRenderState(g_d3d_dev, D3DRS_ALPHABLENDENABLE, FALSE);
+        IDirect3DDevice9_SetTexture(g_d3d_dev, 0, (IDirect3DBaseTexture9 *)g_d3d_tex);
+        IDirect3DDevice9_SetSamplerState(g_d3d_dev, 0, D3DSAMP_MAGFILTER, flt);
+        IDirect3DDevice9_SetSamplerState(g_d3d_dev, 0, D3DSAMP_MINFILTER, flt);
+        IDirect3DDevice9_SetSamplerState(g_d3d_dev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+        IDirect3DDevice9_SetSamplerState(g_d3d_dev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+        IDirect3DDevice9_SetFVF(g_d3d_dev, D3DFVF_XYZRHW | D3DFVF_TEX1);
+        IDirect3DDevice9_DrawPrimitiveUP(g_d3d_dev, D3DPT_TRIANGLESTRIP, 2, verts, sizeof(MgqQuadVertex));
+        IDirect3DDevice9_EndScene(g_d3d_dev);
+    }
+    if (IDirect3DDevice9_Present(g_d3d_dev, NULL, NULL, NULL, NULL) == D3DERR_DEVICELOST) {
+        g_d3d_lost = TRUE;
+    }
+    return TRUE;
+}
+
+typedef HGLRC (WINAPI *PFN_wglCreateContext)(HDC);
+typedef BOOL  (WINAPI *PFN_wglMakeCurrent)(HDC, HGLRC);
+typedef BOOL  (WINAPI *PFN_wglDeleteContext)(HGLRC);
+typedef PROC  (WINAPI *PFN_wglGetProcAddress)(LPCSTR);
+typedef BOOL  (WINAPI *PFN_wglSwapIntervalEXT)(int);
+typedef const GLubyte *(WINAPI *PFN_glGetString)(GLenum);
+typedef void (WINAPI *PFN_glViewport)(GLint, GLint, GLsizei, GLsizei);
+typedef void (WINAPI *PFN_glClearColor)(GLclampf, GLclampf, GLclampf, GLclampf);
+typedef void (WINAPI *PFN_glClear)(GLbitfield);
+typedef void (WINAPI *PFN_glEnable)(GLenum);
+typedef void (WINAPI *PFN_glDisable)(GLenum);
+typedef void (WINAPI *PFN_glGenTextures)(GLsizei, GLuint *);
+typedef void (WINAPI *PFN_glBindTexture)(GLenum, GLuint);
+typedef void (WINAPI *PFN_glDeleteTextures)(GLsizei, const GLuint *);
+typedef void (WINAPI *PFN_glTexParameteri)(GLenum, GLenum, GLint);
+typedef void (WINAPI *PFN_glTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const GLvoid *);
+typedef void (WINAPI *PFN_glTexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const GLvoid *);
+typedef void (WINAPI *PFN_glPixelStorei)(GLenum, GLint);
+typedef void (WINAPI *PFN_glMatrixMode)(GLenum);
+typedef void (WINAPI *PFN_glLoadIdentity)(void);
+typedef void (WINAPI *PFN_glOrtho)(GLdouble, GLdouble, GLdouble, GLdouble, GLdouble, GLdouble);
+typedef void (WINAPI *PFN_glBegin)(GLenum);
+typedef void (WINAPI *PFN_glEnd)(void);
+typedef void (WINAPI *PFN_glTexCoord2f)(GLfloat, GLfloat);
+typedef void (WINAPI *PFN_glVertex2f)(GLfloat, GLfloat);
+
+static HMODULE g_gl_mod = NULL;
+static HDC     g_gl_dc = NULL;
+static HGLRC   g_gl_rc = NULL;
+static GLuint  g_gl_tex = 0;
+static BOOL    g_gl_unavail = FALSE;
+static BOOL    g_gl_npot = FALSE;
+static int     g_gl_tw = 0, g_gl_th = 0;
+
+static PFN_wglCreateContext  p_wglCreateContext;
+static PFN_wglMakeCurrent    p_wglMakeCurrent;
+static PFN_wglDeleteContext  p_wglDeleteContext;
+static PFN_wglGetProcAddress p_wglGetProcAddress;
+static PFN_glGetString       p_glGetString;
+static PFN_glViewport        p_glViewport;
+static PFN_glClearColor      p_glClearColor;
+static PFN_glClear           p_glClear;
+static PFN_glEnable          p_glEnable;
+static PFN_glDisable         p_glDisable;
+static PFN_glGenTextures     p_glGenTextures;
+static PFN_glBindTexture     p_glBindTexture;
+static PFN_glDeleteTextures  p_glDeleteTextures;
+static PFN_glTexParameteri   p_glTexParameteri;
+static PFN_glTexImage2D      p_glTexImage2D;
+static PFN_glTexSubImage2D   p_glTexSubImage2D;
+static PFN_glPixelStorei     p_glPixelStorei;
+static PFN_glMatrixMode      p_glMatrixMode;
+static PFN_glLoadIdentity    p_glLoadIdentity;
+static PFN_glOrtho           p_glOrtho;
+static PFN_glBegin           p_glBegin;
+static PFN_glEnd             p_glEnd;
+static PFN_glTexCoord2f      p_glTexCoord2f;
+static PFN_glVertex2f        p_glVertex2f;
+
+static void mgq_gl_shutdown(void) {
+    if (g_gl_rc) {
+        if (g_gl_dc && p_wglMakeCurrent) p_wglMakeCurrent(g_gl_dc, g_gl_rc);
+        if (g_gl_tex && p_glDeleteTextures) { p_glDeleteTextures(1, &g_gl_tex); g_gl_tex = 0; }
+        if (p_wglMakeCurrent) p_wglMakeCurrent(NULL, NULL);
+        if (p_wglDeleteContext) p_wglDeleteContext(g_gl_rc);
+        g_gl_rc = NULL;
+    }
+    if (g_gl_dc) {
+        if (g_gpu_child) ReleaseDC(g_gpu_child, g_gl_dc);
+        g_gl_dc = NULL;
+    }
+    g_gl_tw = g_gl_th = 0;
+}
+
+static BOOL mgq_gl_load_procs(void) {
+    if (p_wglCreateContext) return TRUE;
+    g_gl_mod = LoadLibraryA("opengl32.dll");
+    if (!g_gl_mod) return FALSE;
+    #define LOAD_GL(fn) do { p_##fn = (PFN_##fn)(void *)GetProcAddress(g_gl_mod, #fn); if (!p_##fn) return FALSE; } while (0)
+    LOAD_GL(wglCreateContext); LOAD_GL(wglMakeCurrent); LOAD_GL(wglDeleteContext);
+    LOAD_GL(wglGetProcAddress); LOAD_GL(glGetString); LOAD_GL(glViewport);
+    LOAD_GL(glClearColor); LOAD_GL(glClear); LOAD_GL(glEnable); LOAD_GL(glDisable);
+    LOAD_GL(glGenTextures); LOAD_GL(glBindTexture); LOAD_GL(glDeleteTextures);
+    LOAD_GL(glTexParameteri); LOAD_GL(glTexImage2D); LOAD_GL(glTexSubImage2D);
+    LOAD_GL(glPixelStorei); LOAD_GL(glMatrixMode); LOAD_GL(glLoadIdentity);
+    LOAD_GL(glOrtho); LOAD_GL(glBegin); LOAD_GL(glEnd);
+    LOAD_GL(glTexCoord2f); LOAD_GL(glVertex2f);
+    #undef LOAD_GL
+    return TRUE;
+}
+
+static BOOL mgq_gl_init(HWND hwnd) {
+    if (g_gl_unavail) return FALSE;
+    if (!mgq_gl_load_procs()) { g_gl_unavail = TRUE; return FALSE; }
+    g_gl_dc = GetDC(hwnd);
+    if (!g_gl_dc) { g_gl_unavail = TRUE; return FALSE; }
+    PIXELFORMATDESCRIPTOR pfd;
+    zero_mem(&pfd, sizeof(pfd));
+    pfd.nSize = sizeof(pfd);
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    pfd.iLayerType = PFD_MAIN_PLANE;
+    int pf = ChoosePixelFormat(g_gl_dc, &pfd);
+    if (!pf || !SetPixelFormat(g_gl_dc, pf, &pfd)) {
+        mgq_gl_shutdown(); g_gl_unavail = TRUE; return FALSE;
+    }
+    g_gl_rc = p_wglCreateContext(g_gl_dc);
+    if (!g_gl_rc || !p_wglMakeCurrent(g_gl_dc, g_gl_rc)) {
+        mgq_gl_shutdown(); g_gl_unavail = TRUE; return FALSE;
+    }
+    const char *renderer = (const char *)p_glGetString(GL_RENDERER);
+    if (renderer && str_contains_ci(renderer, "GDI Generic")) {
+        mgq_gl_shutdown(); g_gl_unavail = TRUE; return FALSE;
+    }
+    const char *ver = (const char *)p_glGetString(GL_VERSION);
+    g_gl_npot = (ver && ver[0] >= '2');
+    PFN_wglSwapIntervalEXT pSwapInt = (PFN_wglSwapIntervalEXT)(void *)p_wglGetProcAddress("wglSwapIntervalEXT");
+    if (pSwapInt) pSwapInt(0);
+    p_glDisable(GL_DEPTH_TEST);
+    p_glDisable(GL_BLEND);
+    p_glEnable(GL_TEXTURE_2D);
+    p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    p_glGenTextures(1, &g_gl_tex);
+    p_glBindTexture(GL_TEXTURE_2D, g_gl_tex);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    return TRUE;
+}
+
+static BOOL mgq_gl_present(HWND hwnd, const uint32_t *bits, int cw, int ch,
+                           int ox, int oy, int ow, int oh, int smooth) {
+    if (!g_gl_rc && !mgq_gl_init(hwnd)) return FALSE;
+    if (!p_wglMakeCurrent(g_gl_dc, g_gl_rc)) return FALSE;
+    p_glViewport(0, 0, cw, ch);
+    p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    p_glClear(GL_COLOR_BUFFER_BIT);
+
+    int tw = g_gl_npot ? GAME_W : next_pow2(GAME_W);
+    int th = g_gl_npot ? GAME_H : next_pow2(GAME_H);
+    p_glBindTexture(GL_TEXTURE_2D, g_gl_tex);
+    if (g_gl_tw != tw || g_gl_th != th) {
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, th, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, NULL);
+        g_gl_tw = tw; g_gl_th = th;
+    }
+    p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GAME_W, GAME_H, GL_BGRA_EXT, GL_UNSIGNED_BYTE, bits);
+    GLint flt = smooth ? GL_LINEAR : GL_NEAREST;
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
+
+    p_glViewport(ox, ch - oy - oh, ow, oh);
+    p_glMatrixMode(GL_PROJECTION); p_glLoadIdentity(); p_glOrtho(0.0, 1.0, 0.0, 1.0, -1.0, 1.0);
+    p_glMatrixMode(GL_MODELVIEW);  p_glLoadIdentity();
+    float u1 = (float)GAME_W / (float)g_gl_tw;
+    float v1 = (float)GAME_H / (float)g_gl_th;
+    if (!g_gl_npot && smooth) {
+        u1 = ((float)GAME_W - 0.5f) / (float)g_gl_tw;
+        v1 = ((float)GAME_H - 0.5f) / (float)g_gl_th;
+    }
+    /* Top-down DIBSection: row 0 (v=0) is top of screen (y=1), row GAME_H-1 (v=v1) is bottom (y=0) */
+    p_glBegin(GL_QUADS);
+    p_glTexCoord2f(0.0f, v1);   p_glVertex2f(0.0f, 0.0f);
+    p_glTexCoord2f(u1,   v1);   p_glVertex2f(1.0f, 0.0f);
+    p_glTexCoord2f(u1,   0.0f); p_glVertex2f(1.0f, 1.0f);
+    p_glTexCoord2f(0.0f, 0.0f); p_glVertex2f(0.0f, 1.0f);
+    p_glEnd();
+    SwapBuffers(g_gl_dc);
+    return TRUE;
+}
+
+static void mgq_gpu_shutdown_backends(void) {
+    mgq_d3d_shutdown();
+    mgq_gl_shutdown();
+    g_gpu_backend = 0;
+}
+
+static BOOL mgq_gpu_present(HWND parent, const uint32_t *bits, int cw, int ch,
+                            int ox, int oy, int ow, int oh, int smooth) {
+    if (!parent || !bits || cw <= 0 || ch <= 0 || ow <= 0 || oh <= 0) return FALSE;
+    HWND child = mgq_gpu_ensure_child(parent, cw, ch);
+    if (!child) return FALSE;
+    if (!g_d3d_unavail && (g_gpu_backend == 0 || g_gpu_backend == 1)) {
+        if (mgq_d3d_present(child, bits, cw, ch, ox, oy, ow, oh, smooth)) {
+            g_gpu_backend = 1;
+            return TRUE;
+        }
+        mgq_d3d_shutdown();
+        if (g_gpu_child && IsWindow(g_gpu_child)) DestroyWindow(g_gpu_child);
+        g_gpu_child = NULL; g_gpu_child_vis = FALSE; g_gpu_child_w = g_gpu_child_h = 0;
+        child = mgq_gpu_ensure_child(parent, cw, ch);
+        if (!child) return FALSE;
+    }
+    if (!g_gl_unavail && (g_gpu_backend == 0 || g_gpu_backend == 2)) {
+        if (mgq_gl_present(child, bits, cw, ch, ox, oy, ow, oh, smooth)) {
+            g_gpu_backend = 2;
+            return TRUE;
+        }
+    }
+    mgq_gpu_hide();
+    g_gpu_backend = 0;
+    return FALSE;
+}
+
+static void mgq_gpu_hide(void) {
+    if (g_gpu_child && g_gpu_child_vis && IsWindow(g_gpu_child)) {
+        ShowWindow(g_gpu_child, SW_HIDE);
+        g_gpu_child_vis = FALSE;
+    }
+}
+
+static void mgq_gpu_shutdown(void) {
+    mgq_gpu_shutdown_backends();
+    if (g_gpu_child && IsWindow(g_gpu_child)) DestroyWindow(g_gpu_child);
+    g_gpu_child = NULL;
+    g_gpu_parent = NULL;
+    g_gpu_child_vis = FALSE;
+    g_gpu_child_w = g_gpu_child_h = 0;
+}
+
+/* =========================================================================
  * GDI Compose Buffer & Options Overlay Renderer (GUI thread)
  * ========================================================================= */
 static void ensure_gdi_buffers(HDC ref_dc) {
     if (!g_frame_dc) {
+        BITMAPINFO bmi;
+        zero_mem(&bmi, sizeof(bmi));
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = GAME_W;
+        bmi.bmiHeader.biHeight = -GAME_H; /* top-down 32-bit BGRA for direct GPU upload */
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
         g_frame_dc = CreateCompatibleDC(ref_dc);
-        g_frame_bmp = CreateCompatibleBitmap(ref_dc, GAME_W, GAME_H);
+        g_frame_bmp = CreateDIBSection(ref_dc, &bmi, DIB_RGB_COLORS, (void **)&g_frame_bits, NULL, 0);
         SelectObject(g_frame_dc, g_frame_bmp);
         PatBlt(g_frame_dc, 0, 0, GAME_W, GAME_H, BLACKNESS);
     }
@@ -1615,19 +2128,24 @@ static void present_to_window(HWND hwnd, HDC target_dc) {
         src_dc = g_comp_dc;
     }
 
-    if (cw == GAME_W && ch == GAME_H && ox == 0 && oy == 0) {
+    if ((cw == GAME_W && ch == GAME_H && ox == 0 && oy == 0) || g_native_fs) {
+        mgq_gpu_hide();
         g_orig_bitblt(hdc, 0, 0, GAME_W, GAME_H, src_dc, 0, 0, SRCCOPY);
     } else {
-        if (g_bars_dirty) {
-            if (ox > 0) PatBlt(hdc, 0, 0, ox, ch, BLACKNESS);
-            if (ox + ow < cw) PatBlt(hdc, ox + ow, 0, cw - (ox + ow), ch, BLACKNESS);
-            if (oy > 0) PatBlt(hdc, ox, 0, ow, oy, BLACKNESS);
-            if (oy + oh < ch) PatBlt(hdc, ox, oy + oh, ow, ch - (oy + oh), BLACKNESS);
-            g_bars_dirty = FALSE;
+        const uint32_t *src_bits = (src_dc == g_comp_dc) ? g_comp_bits : g_frame_bits;
+        GdiFlush();
+        if (!src_bits || !mgq_gpu_present(hwnd, src_bits, cw, ch, ox, oy, ow, oh, g_opt.scale_filter == 0)) {
+            if (g_bars_dirty) {
+                if (ox > 0) PatBlt(hdc, 0, 0, ox, ch, BLACKNESS);
+                if (ox + ow < cw) PatBlt(hdc, ox + ow, 0, cw - (ox + ow), ch, BLACKNESS);
+                if (oy > 0) PatBlt(hdc, ox, 0, ow, oy, BLACKNESS);
+                if (oy + oh < ch) PatBlt(hdc, ox, oy + oh, ow, ch - (oy + oh), BLACKNESS);
+                g_bars_dirty = FALSE;
+            }
+            SetStretchBltMode(hdc, g_opt.scale_filter == 0 ? HALFTONE : COLORONCOLOR);
+            if (g_opt.scale_filter == 0) SetBrushOrgEx(hdc, 0, 0, NULL);
+            g_orig_stretchblt(hdc, ox, oy, ow, oh, src_dc, 0, 0, GAME_W, GAME_H, SRCCOPY);
         }
-        SetStretchBltMode(hdc, g_opt.scale_filter == 0 ? HALFTONE : COLORONCOLOR);
-        if (g_opt.scale_filter == 0) SetBrushOrgEx(hdc, 0, 0, NULL);
-        g_orig_stretchblt(hdc, ox, oy, ow, oh, src_dc, 0, 0, GAME_W, GAME_H, SRCCOPY);
     }
 
     if (!target_dc) ReleaseDC(hwnd, hdc);
@@ -2296,6 +2814,7 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     if (msg == WM_NCDESTROY) {
+        mgq_gpu_shutdown();
         if (orig) {
             SetWindowLongA(hwnd, GWL_WNDPROC, (LONG)(intptr_t)orig);
             g_orig_wndproc = NULL;
@@ -3109,6 +3628,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_DETACH) {
         g_stop = 1;
+        mgq_gpu_shutdown_backends();
     }
     return TRUE;
 }
