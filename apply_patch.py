@@ -3,13 +3,13 @@
 Monster Girl Quest! Complete Trilogy (RogueTranslations v1.1, Jan 2, 2014)
 Save-Anywhere, Bugfix, Controller & Options Patcher (v6.4)
 
-Engine patches (mon_que.exe — .patch section extended 0x378 -> 0xA00 inside VirtualSize 0x1000):
+Engine patches (mon_que.exe — .patch section extended 0x378 -> 0xC00 inside VirtualSize 0x1000):
   1. Hook 1 (0x45FFE1 -> 0x781380): Calls native savepoint() (0x442E80) on '>' English
      dialogue pages after clearing pending newpage_flag, matching Japanese text behavior.
   2. Hook 2 (0x42E70B -> 0x781400): Clamps negative mid() lengths to 0 and strips any
      dangling trailing CP932 lead byte before NUL termination.
-  3. Hook 3 (0x4608B0 -> 0x781480): Binary-searches a sorted 84-entry table of exact script
-     byte offsets for all town (*city*_main) and world-map (*map*_2) entries and calls
+  3. Hook 3 (0x4608B0 -> 0x781480): Binary-searches a sorted 89-entry table of exact script
+     byte offsets for all story map, town (*city*_main), and world-map (*map*_2) entries and calls
      savepoint() on entry with ZERO byte-offset shift in nscript.dat (100% legacy save compat).
   4. Hook 4 (0x4355D7 -> 0x781500): Calls savepoint() at the start of every `csel` command
      (with script cursor pointing at `csel` via [0x62F54C]) covering all 117 choice menus.
@@ -46,7 +46,6 @@ import hashlib
 import os
 import re
 import shutil
-import stat
 import struct
 import sys
 
