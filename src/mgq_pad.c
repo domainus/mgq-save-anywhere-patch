@@ -761,6 +761,7 @@ static int g_menu_tab = 0;     /* 0=Graphics, 1=Audio, 2=Controls, 3=Gameplay */
 static int g_menu_row = 0;
 static int g_capture_act = 0;
 static DWORD g_capture_deadline = 0;
+static WORD g_suppress_repeat_vk = 0;
 static BOOL g_on_config_screen = FALSE;
 static BOOL g_hover_cfg_btn = FALSE;
 
@@ -1758,14 +1759,22 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     /* Keyboard handling: Options overlay, Key capture, and Rebindable Keys */
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         WORD vk = (WORD)wp;
+        BOOL first_press = ((lp & 0x40000000L) == 0);
+        if (g_suppress_repeat_vk) {
+            if (vk == g_suppress_repeat_vk && !first_press) return 0;
+            if (first_press) g_suppress_repeat_vk = 0;
+        }
         if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
             if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
+                if (!first_press) return 0;
                 if (vk == VK_ESCAPE && g_capture_act != ACT_CANCEL) {
+                    g_suppress_repeat_vk = vk;
                     InterlockedExchange(&g_capturing_key, 0);
                     present_to_window(hwnd, NULL);
                     return 0;
                 }
                 if (is_bindable_vk(vk)) {
+                    g_suppress_repeat_vk = vk;
                     rebind_action_key(g_capture_act, vk);
                     InterlockedExchange(&g_capturing_key, 0);
                     present_to_window(hwnd, NULL);
@@ -1776,25 +1785,32 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (vk == VK_DOWN) handle_menu_nav(hwnd, PM_DOWN);
             else if (vk == VK_LEFT) handle_menu_nav(hwnd, PM_LEFT);
             else if (vk == VK_RIGHT) handle_menu_nav(hwnd, PM_RIGHT);
-            else if (vk == VK_RETURN || vk == VK_SPACE) handle_menu_nav(hwnd, PM_OK);
-            else if (vk == VK_ESCAPE || vk == g_opt.keys[ACT_OPTIONS]) handle_menu_nav(hwnd, PM_CANCEL);
-            else if (vk == 'Q' || vk == VK_PRIOR) handle_menu_nav(hwnd, PM_PREVTAB);
-            else if (vk == 'W' || vk == VK_NEXT || vk == VK_TAB) handle_menu_nav(hwnd, PM_NEXTTAB);
+            else if (vk == VK_RETURN || vk == VK_SPACE) {
+                if (first_press) handle_menu_nav(hwnd, PM_OK);
+            } else if (vk == VK_ESCAPE || vk == g_opt.keys[ACT_OPTIONS]) {
+                if (first_press) {
+                    g_suppress_repeat_vk = vk;
+                    handle_menu_nav(hwnd, PM_CANCEL);
+                }
+            } else if (vk == 'Q' || vk == VK_PRIOR) {
+                if (first_press) handle_menu_nav(hwnd, PM_PREVTAB);
+            } else if (vk == 'W' || vk == VK_NEXT || vk == VK_TAB) {
+                if (first_press) handle_menu_nav(hwnd, PM_NEXTTAB);
+            }
             return 0;
         }
 
-        /* Open Options hotkey */
+        /* Open Options hotkey (one-shot, ignore OS key-repeat) */
         if (vk == g_opt.keys[ACT_OPTIONS]) {
-            open_options_menu(hwnd);
+            if (first_press) open_options_menu(hwnd);
             return 0;
         }
-        /* Toggle Windowed Fullscreen hotkey */
+        /* Toggle Windowed Fullscreen hotkey (one-shot, ignore OS key-repeat) */
         if (vk == g_opt.keys[ACT_FULLSCREEN]) {
-            PostMessageA(hwnd, WM_MGQ_TOGGLE_FS, 0, 0);
+            if (first_press) PostMessageA(hwnd, WM_MGQ_TOGGLE_FS, 0, 0);
             return 0;
         }
         /* Rebound actions (only trigger on non-autorepeat for one-shot actions) */
-        BOOL first_press = ((lp & 0x40000000L) == 0);
         if (vk == g_opt.keys[ACT_ADVANCE] && vk != VK_RETURN && vk != VK_SPACE) {
             return orig ? CallWindowProcA(orig, hwnd, msg, VK_RETURN, lp) : 0;
         }
@@ -1827,8 +1843,12 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
-        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) return 0;
         WORD vk = (WORD)wp;
+        if (g_suppress_repeat_vk && vk == g_suppress_repeat_vk) {
+            g_suppress_repeat_vk = 0;
+            return 0;
+        }
+        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) return 0;
         if (vk == g_opt.keys[ACT_ADVANCE] && vk != VK_RETURN && vk != VK_SPACE) {
             return orig ? CallWindowProcA(orig, hwnd, msg, VK_RETURN, lp) : 0;
         }
