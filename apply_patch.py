@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Monster Girl Quest! Complete Trilogy (RogueTranslations v1.1, Jan 2, 2014)
-Save-Anywhere, Bugfix & Complete English Polish Patcher (v4)
+Save-Anywhere, Bugfix, Controller & Options Patcher (v6.4)
 
 Engine patches (mon_que.exe — .patch section extended 0x378 -> 0xA00 inside VirtualSize 0x1000):
   1. Hook 1 (0x45FFE1 -> 0x781380): Calls native savepoint() (0x442E80) on '>' English
@@ -41,12 +41,9 @@ Script patches (nscript.dat — exact 376,820 lines; 0-byte shift across lines 1
      Monsterpedia names (L311432..338638) and 48 Mod Library lines (L371051..373942) including
      the missing `mov $sel1,"` bug on L372755 (0 Japanese executable lines remaining).
 """
+import argparse
 import hashlib
 import os
-import re
-import struct
-import sys
-import argparse
 import re
 import shutil
 import stat
@@ -1436,11 +1433,11 @@ def restore_backups(game_dir: str) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Apply MGQ Complete Trilogy Save-Anywhere + Bugfix + Controller Patch (v6.2)")
+    ap = argparse.ArgumentParser(description="Apply MGQ Complete Trilogy Save-Anywhere + Bugfix + Options/Controller Patch (v6.4)")
     ap.add_argument("game_dir", help="Path to the MGQ Part 3 folder containing mon_que.exe and nscript.dat")
     ap.add_argument("--restore", action="store_true", help="Restore pre-patch backups and remove mgq_pad.dll")
     ap.add_argument("--no-controller", action="store_true", help="Skip installing mgq_pad.dll")
-    ap.add_argument("--no-dummy-art", action="store_true", help="Skip replacing system/saveload_dummy.jpg")
+    ap.add_argument("--no-dummy-art", action="store_true", help="Skip replacing custom system/ UI bitmaps")
     args = ap.parse_args()
 
     game_dir = os.path.abspath(args.game_dir)

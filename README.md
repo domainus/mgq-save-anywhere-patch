@@ -66,10 +66,11 @@ Secondary Win32 `#32770` popups (`yesnobox` / `input`) get hidden behind the ful
 | **X (Square)** | `Enter` (Secondary Confirm) | Advance dialogue cleanly | Confirm (`OK`) |
 | **Y (Triangle)** | Wheel Up (Scroll Up / Backlog) | Open Backlog (Wheel Up) | — |
 | **LT + A / LT + B (or X)** | — | **Quick-Save** (`SAVE` screen) / **Quick-Load** (`LOAD` screen) | — |
+| **LB + RB (L1 + R1)** | Open / Close In-Game **Options** Overlay | Open / Close In-Game **Options** Overlay | — |
 | **LB / RB (L1 / R1)** | `PageUp` / `PageDown` (scroll lists & pages) | `LB`: Hide/Show Text Window · `RB`: Toggle Auto-Read | — |
 | **RT (R2)** (hold) | Hold `Ctrl` (Fast-Forward Skip) | Hold `Ctrl` (Fast-Forward Skip) | — |
 | **Start (Menu)** | `Escape` (System Menu / Back) | Open System Menu (`Escape`) | Explicit Cancel |
-| **Back / View** | `Alt+Enter` (Toggle Fullscreen / Windowed) | `Alt+Enter` (Toggle Fullscreen / Windowed) | — |
+| **Back / View** | Toggle Windowed Fullscreen (`F11`) | Toggle Windowed Fullscreen (`F11`) | — |
 | **Right Stick (+ LT)** | Free analog mouse cursor anytime (`LT` = 0.35x precision) | Free analog mouse cursor anytime (`LT` = 0.35x precision) | — |
 
 Held digital buttons, analog Left Stick directions, and LT/RT are automatically suppressed across focus and dialog transitions until physically released.
@@ -107,5 +108,5 @@ make clean && make
 ## Verified Output SHA-256 Checksums (v6.4)
 - `mon_que.exe`: `42b6891e3b940f9f3c758ef30a6e9c50d7fb66259550952336af1518fdd55e65`
 - `nscript.dat`: `7c0856b45343fec23d1eb5bd228ed423bb42d73c375b44c6f375be2dec3bbb92`
-- `mgq_pad.dll`: `48bb155083bc053d1b2a5d983aab5a581c4d7bb2b9b7d739a70af83931e7c4f6`
+- `mgq_pad.dll`: `69ea994703485af447c457b41474f8c04f83b20eec3e539aa43f3160c752b58d`
 - `system/saveload_dummy.jpg`: `2086b5057e1ed5ae14f6281a80d82fa9af83fcab2afe072b90b682875492e330`

@@ -146,6 +146,7 @@ static int iabs32(int v) { return v < 0 ? -v : v; }
 #define WM_MGQ_PAD_MENU      (WM_APP + 44)
 #define WM_MGQ_REDRAW        (WM_APP + 45)
 #define WM_MGQ_APPLY_AUDIO   (WM_APP + 46)
+#define MGQ_CAPTURE_TIMER_ID 0x4D47511u
 
 /* Pad menu action codes for WM_MGQ_PAD_MENU */
 #define PM_UP      1
@@ -497,6 +498,7 @@ static const short PCT_TO_MB[101] = {
 };
 
 #define MAX_DS_BUFS 64
+#define MAX_WO_HANDLES 8
 typedef struct {
     void *buf;
     int   is_bgm;
@@ -505,12 +507,15 @@ typedef struct {
 
 static CRITICAL_SECTION g_audio_cs;
 static DsBufEntry g_ds_bufs[MAX_DS_BUFS];
+static HWAVEOUT g_wo_handles[MAX_WO_HANDLES];
 static volatile LONG g_unfocused_muted = 0;
 
 typedef HRESULT (WINAPI *PFN_DSCreate)(const void *guid, void **ppDS, void *outer);
 typedef HRESULT (WINAPI *PFN_DSSetCoop)(void *self, HWND hwnd, DWORD level);
 typedef HRESULT (WINAPI *PFN_DSCreateBuf)(void *self, const void *desc, void **ppBuf, void *outer);
+typedef ULONG   (WINAPI *PFN_COMAddRef)(void *self);
 typedef ULONG   (WINAPI *PFN_COMRelease)(void *self);
+typedef HRESULT (WINAPI *PFN_DSBufGetCaps)(void *self, void *caps);
 typedef HRESULT (WINAPI *PFN_DSBufPlay)(void *self, DWORD r1, DWORD prio, DWORD flags);
 typedef HRESULT (WINAPI *PFN_DSBufSetVol)(void *self, LONG vol);
 
@@ -518,6 +523,8 @@ static PFN_DSCreateBuf g_orig_ds_create_buf = NULL;
 static PFN_COMRelease  g_orig_dsb_release   = NULL;
 static PFN_DSBufPlay   g_orig_dsb_play      = NULL;
 static PFN_DSBufSetVol g_orig_dsb_setvol    = NULL;
+
+static ULONG WINAPI hook_dsb_release(void *self);
 
 static BOOL addr_in_module(void *addr, const char *mod_name) {
     HMODULE hm = GetModuleHandleA(mod_name);
@@ -546,6 +553,37 @@ static LONG compute_ds_vol(LONG raw_vol, int is_bgm) {
     return v;
 }
 
+static BOOL is_primary_ds_buf(void *buf) {
+    if (!buf) return TRUE;
+    void **vt = *(void ***)buf;
+    PFN_DSBufGetCaps pGetCaps = (PFN_DSBufGetCaps)vt[3];
+    if (!pGetCaps) return FALSE;
+    DWORD caps[5]; /* DSBCAPS (20 bytes): dwSize, dwFlags, ... */
+    zero_mem(caps, sizeof(caps));
+    caps[0] = 20;
+    if (pGetCaps(buf, caps) != S_OK) return FALSE;
+    return (caps[1] & 1u) != 0; /* DSBCAPS_PRIMARYBUFFER */
+}
+
+static DWORD compute_waveout_vol(void) {
+    int pct = effective_audio_pct(0);
+    DWORD v = (DWORD)((pct * 65535 + 50) / 100);
+    if (v > 0xFFFFu) v = 0xFFFFu;
+    return v | (v << 16);
+}
+
+static void wo_track_handle(HWAVEOUT hwo) {
+    if (!hwo) return;
+    EnterCriticalSection(&g_audio_cs);
+    int free_i = -1;
+    for (int i = 0; i < MAX_WO_HANDLES; i++) {
+        if (g_wo_handles[i] == hwo) { LeaveCriticalSection(&g_audio_cs); return; }
+        if (!g_wo_handles[i] && free_i < 0) free_i = i;
+    }
+    if (free_i >= 0) g_wo_handles[free_i] = hwo;
+    LeaveCriticalSection(&g_audio_cs);
+}
+
 static void ds_track_buf(void *buf, int is_bgm) {
     if (!buf) return;
     EnterCriticalSection(&g_audio_cs);
@@ -567,66 +605,117 @@ static void ds_track_buf(void *buf, int is_bgm) {
 }
 
 static void audio_apply_live(void) {
-    if (!g_orig_dsb_setvol) return;
-    void *ptrs[MAX_DS_BUFS];
-    LONG vols[MAX_DS_BUFS];
-    int count = 0;
-    EnterCriticalSection(&g_audio_cs);
-    for (int i = 0; i < MAX_DS_BUFS; i++) {
-        if (g_ds_bufs[i].buf) {
-            ptrs[count] = g_ds_bufs[i].buf;
-            vols[count] = compute_ds_vol(g_ds_bufs[i].raw_vol, g_ds_bufs[i].is_bgm);
-            count++;
+    /* Apply live volume to tracked DirectSound buffers with AddRef protection against concurrent Release */
+    if (g_orig_dsb_setvol && g_orig_dsb_release) {
+        void *ptrs[MAX_DS_BUFS];
+        LONG vols[MAX_DS_BUFS];
+        int count = 0;
+        EnterCriticalSection(&g_audio_cs);
+        for (int i = 0; i < MAX_DS_BUFS; i++) {
+            if (g_ds_bufs[i].buf) {
+                void *b = g_ds_bufs[i].buf;
+                void **vt = *(void ***)b;
+                PFN_COMAddRef pAddRef = (PFN_COMAddRef)vt[1];
+                pAddRef(b);
+                ptrs[count] = b;
+                vols[count] = compute_ds_vol(g_ds_bufs[i].raw_vol, g_ds_bufs[i].is_bgm);
+                count++;
+            }
+        }
+        LeaveCriticalSection(&g_audio_cs);
+        for (int i = 0; i < count; i++) {
+            g_orig_dsb_setvol(ptrs[i], vols[i]);
+            hook_dsb_release(ptrs[i]);
         }
     }
+    /* Apply live volume to any tracked waveOut handles non-destructively */
+    HWAVEOUT wos[MAX_WO_HANDLES];
+    int wcount = 0;
+    EnterCriticalSection(&g_audio_cs);
+    for (int i = 0; i < MAX_WO_HANDLES; i++) {
+        if (g_wo_handles[i]) wos[wcount++] = g_wo_handles[i];
+    }
     LeaveCriticalSection(&g_audio_cs);
-    for (int i = 0; i < count; i++) {
-        g_orig_dsb_setvol(ptrs[i], vols[i]);
+    DWORD wv = compute_waveout_vol();
+    for (int i = 0; i < wcount; i++) {
+        if (waveOutSetVolume(wos[i], wv) != MMSYSERR_NOERROR) {
+            EnterCriticalSection(&g_audio_cs);
+            for (int j = 0; j < MAX_WO_HANDLES; j++) {
+                if (g_wo_handles[j] == wos[i]) { g_wo_handles[j] = NULL; break; }
+            }
+            LeaveCriticalSection(&g_audio_cs);
+        }
     }
 }
 
 static HRESULT WINAPI hook_ds_create_buf(void *self, const void *desc, void **ppBuf, void *outer) {
     void *ret_addr = __builtin_return_address(0);
-    HRESULT hr = g_orig_ds_create_buf(self, desc, ppBuf, outer);
-    if (hr == S_OK && ppBuf && *ppBuf) {
-        /* Skip primary buffers (dwFlags bit 0 = DSBCAPS_PRIMARYBUFFER) */
-        DWORD flags = desc ? ((const DWORD *)desc)[1] : 0;
-        if ((flags & 1u) == 0) {
-            int is_bgm = addr_in_module(ret_addr, "nsogg2.dll") ? 1 : 0;
-            ds_track_buf(*ppBuf, is_bgm);
-            if (g_orig_dsb_setvol) {
-                g_orig_dsb_setvol(*ppBuf, compute_ds_vol(0, is_bgm));
+    DWORD flags = desc ? ((const DWORD *)desc)[1] : 0;
+    BOOL is_primary = ((flags & 1u) != 0);
+    HRESULT hr;
+    /* Ensure secondary buffers have DSBCAPS_CTRLVOLUME (0x80) so SetVolume works */
+    if (desc && !is_primary && (flags & 0x00000080u) == 0) {
+        DWORD sz = ((const DWORD *)desc)[0];
+        if (sz >= 20 && sz <= 36) {
+            DWORD mod_desc[9];
+            zero_mem(mod_desc, sizeof(mod_desc));
+            for (DWORD i = 0; i < sz; i++) {
+                ((unsigned char *)mod_desc)[i] = ((const unsigned char *)desc)[i];
             }
+            mod_desc[1] |= 0x00000080u;
+            hr = g_orig_ds_create_buf(self, mod_desc, ppBuf, outer);
+            if (hr != S_OK) {
+                hr = g_orig_ds_create_buf(self, desc, ppBuf, outer);
+            }
+        } else {
+            hr = g_orig_ds_create_buf(self, desc, ppBuf, outer);
+        }
+    } else {
+        hr = g_orig_ds_create_buf(self, desc, ppBuf, outer);
+    }
+    if (hr == S_OK && ppBuf && *ppBuf && !is_primary) {
+        int is_bgm = addr_in_module(ret_addr, "nsogg2.dll") ? 1 : 0;
+        ds_track_buf(*ppBuf, is_bgm);
+        if (g_orig_dsb_setvol) {
+            g_orig_dsb_setvol(*ppBuf, compute_ds_vol(0, is_bgm));
         }
     }
     return hr;
 }
 
 static ULONG WINAPI hook_dsb_release(void *self) {
+    EnterCriticalSection(&g_audio_cs);
     ULONG rc = g_orig_dsb_release(self);
     if (rc == 0) {
-        EnterCriticalSection(&g_audio_cs);
         for (int i = 0; i < MAX_DS_BUFS; i++) {
             if (g_ds_bufs[i].buf == self) { g_ds_bufs[i].buf = NULL; break; }
         }
-        LeaveCriticalSection(&g_audio_cs);
     }
+    LeaveCriticalSection(&g_audio_cs);
     return rc;
 }
 
 static HRESULT WINAPI hook_dsb_play(void *self, DWORD r1, DWORD prio, DWORD flags) {
     int is_bgm = (flags & 1u) ? 1 : 0; /* DSBPLAY_LOOPING */
     LONG raw_v = 0;
+    BOOL found = FALSE;
     EnterCriticalSection(&g_audio_cs);
     for (int i = 0; i < MAX_DS_BUFS; i++) {
         if (g_ds_bufs[i].buf == self) {
             if (is_bgm) g_ds_bufs[i].is_bgm = 1;
             else is_bgm = g_ds_bufs[i].is_bgm;
             raw_v = g_ds_bufs[i].raw_vol;
+            found = TRUE;
             break;
         }
     }
     LeaveCriticalSection(&g_audio_cs);
+    if (!found) {
+        if (is_primary_ds_buf(self)) {
+            return g_orig_dsb_play(self, r1, prio, flags);
+        }
+        ds_track_buf(self, is_bgm);
+    }
     if (g_orig_dsb_setvol) {
         g_orig_dsb_setvol(self, compute_ds_vol(raw_v, is_bgm));
     }
@@ -635,15 +724,28 @@ static HRESULT WINAPI hook_dsb_play(void *self, DWORD r1, DWORD prio, DWORD flag
 
 static HRESULT WINAPI hook_dsb_setvol(void *self, LONG vol) {
     int is_bgm = 0;
+    BOOL found = FALSE;
     EnterCriticalSection(&g_audio_cs);
     for (int i = 0; i < MAX_DS_BUFS; i++) {
         if (g_ds_bufs[i].buf == self) {
             g_ds_bufs[i].raw_vol = vol;
             is_bgm = g_ds_bufs[i].is_bgm;
+            found = TRUE;
             break;
         }
     }
     LeaveCriticalSection(&g_audio_cs);
+    if (!found) {
+        if (is_primary_ds_buf(self)) {
+            return g_orig_dsb_setvol(self, vol);
+        }
+        ds_track_buf(self, 0);
+        EnterCriticalSection(&g_audio_cs);
+        for (int i = 0; i < MAX_DS_BUFS; i++) {
+            if (g_ds_bufs[i].buf == self) { g_ds_bufs[i].raw_vol = vol; break; }
+        }
+        LeaveCriticalSection(&g_audio_cs);
+    }
     return g_orig_dsb_setvol(self, compute_ds_vol(vol, is_bgm));
 }
 
@@ -691,11 +793,13 @@ static void install_dsound_hooks(HWND hwnd) {
     void *pBuf = NULL;
     if (pCreateBuf(pDS, desc, &pBuf, NULL) == S_OK && pBuf) {
         void **buf_vt = *(void ***)pBuf;
+        PFN_COMRelease pBufRel = (PFN_COMRelease)buf_vt[2];
         patch_ptr(&ds_vt[3],  (void *)hook_ds_create_buf, (void **)&g_orig_ds_create_buf);
         patch_ptr(&buf_vt[2], (void *)hook_dsb_release,   (void **)&g_orig_dsb_release);
         patch_ptr(&buf_vt[12],(void *)hook_dsb_play,      (void **)&g_orig_dsb_play);
         patch_ptr(&buf_vt[15],(void *)hook_dsb_setvol,    (void **)&g_orig_dsb_setvol);
-        g_orig_dsb_release(pBuf);
+        if (g_orig_dsb_release) g_orig_dsb_release(pBuf);
+        else if (pBufRel) pBufRel(pBuf);
     }
     pDSRel(pDS);
 }
@@ -704,19 +808,9 @@ typedef MMRESULT (WINAPI *PFN_WaveOutWrite)(HWAVEOUT, LPWAVEHDR, UINT);
 static PFN_WaveOutWrite g_orig_wave_out_write = NULL;
 
 static MMRESULT WINAPI hook_waveOutWrite(HWAVEOUT hwo, LPWAVEHDR pwh, UINT cbwh) {
-    if (pwh && pwh->lpData && pwh->dwBufferLength >= 2) {
-        int pct = effective_audio_pct(0);
-        if (pct < 100) {
-            int16_t *samples = (int16_t *)pwh->lpData;
-            DWORD count = pwh->dwBufferLength / 2;
-            if (pct <= 0) {
-                zero_mem(samples, count * 2);
-            } else {
-                for (DWORD i = 0; i < count; i++) {
-                    samples[i] = (int16_t)(((int)samples[i] * pct) / 100);
-                }
-            }
-        }
+    if (hwo) {
+        wo_track_handle(hwo);
+        waveOutSetVolume(hwo, compute_waveout_vol());
     }
     return g_orig_wave_out_write(hwo, pwh, cbwh);
 }
@@ -737,6 +831,7 @@ static HANDLE g_thread = NULL;
 static LONG g_orig_style = 0;
 static LONG g_orig_exstyle = 0;
 static BOOL g_native_fs = FALSE;
+static int g_last_win_mode = 0;
 static BOOL g_bars_dirty = TRUE;
 
 /* Offscreen 800x600 mirror + DIBSection compose buffer (GUI thread only) */
@@ -762,6 +857,11 @@ static int g_menu_row = 0;
 static int g_capture_act = 0;
 static DWORD g_capture_deadline = 0;
 static WORD g_suppress_repeat_vk = 0;
+static BOOL g_eat_lbuttonup = FALSE;
+static BOOL g_eat_rbuttonup = FALSE;
+static BOOL g_dragging_slider = FALSE;
+static int g_last_hover_sx = -10000;
+static int g_last_hover_sy = -10000;
 static BOOL g_on_config_screen = FALSE;
 static BOOL g_hover_cfg_btn = FALSE;
 
@@ -804,7 +904,7 @@ static PFN_GetAsyncKeyState g_orig_getasynckey  = NULL;
 
 static void send_key(WORD vk, BOOL down);
 static void tap_key(WORD vk);
-static void tap_alt_enter(void);
+static void send_native_alt_enter(HWND hwnd);
 static void send_mouse_btn(DWORD flag);
 static void send_mouse_wheel(int delta);
 static void click_game_xy(HWND main_hwnd, DWORD my_pid, int gx, int gy);
@@ -878,7 +978,17 @@ static BOOL check_on_config_screen(void) {
 /* =========================================================================
  * Display Mode & Window Sizing (GUI thread)
  * ========================================================================= */
-static void get_work_area(int *wx, int *wy, int *ww, int *wh) {
+static void get_work_area(HWND hwnd, int *wx, int *wy, int *ww, int *wh) {
+    HMONITOR hmon = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+    MONITORINFO mi;
+    zero_mem(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (hmon && GetMonitorInfoA(hmon, &mi) &&
+        mi.rcWork.right > mi.rcWork.left && mi.rcWork.bottom > mi.rcWork.top) {
+        *wx = mi.rcWork.left; *wy = mi.rcWork.top;
+        *ww = mi.rcWork.right - mi.rcWork.left; *wh = mi.rcWork.bottom - mi.rcWork.top;
+        return;
+    }
     RECT rc;
     if (SystemParametersInfoA(SPI_GETWORKAREA, 0, &rc, 0) && rc.right > rc.left && rc.bottom > rc.top) {
         *wx = rc.left; *wy = rc.top; *ww = rc.right - rc.left; *wh = rc.bottom - rc.top;
@@ -932,6 +1042,14 @@ static void compute_res_client(int res_idx, int ww, int wh, int margin_w, int ma
     *out_h = ch;
 }
 
+static void send_native_alt_enter(HWND hwnd) {
+    WNDPROC orig = g_orig_wndproc;
+    if (!orig || !hwnd) return;
+    /* Forward Alt+Enter synchronously to NScripter (no SendInput Sleep or overlay self-interception) */
+    CallWindowProcA(orig, hwnd, WM_SYSKEYDOWN, VK_RETURN, (LPARAM)0x201C0001L);
+    CallWindowProcA(orig, hwnd, WM_SYSKEYUP,   VK_RETURN, (LPARAM)0xE01C0001L);
+}
+
 static void apply_display_mode(HWND hwnd, BOOL force) {
     if (!hwnd || !IsWindow(hwnd)) return;
     if (!g_orig_style) {
@@ -946,19 +1064,20 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
     }
 
     if (g_native_fs && g_opt.display_mode != 3) {
-        tap_alt_enter();
+        send_native_alt_enter(hwnd);
         g_native_fs = FALSE;
     }
 
     HWND z_order = g_opt.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST;
     if (g_opt.display_mode == 0) {
+        g_last_win_mode = 0;
         LONG style = g_orig_style;
         if (g_opt.resizable_window) style |= (WS_THICKFRAME | WS_MAXIMIZEBOX);
         else style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
         SetWindowLongA(hwnd, GWL_STYLE, style);
         SetWindowLongA(hwnd, GWL_EXSTYLE, g_orig_exstyle);
         int wx, wy, ww, wh, cw, ch;
-        get_work_area(&wx, &wy, &ww, &wh);
+        get_work_area(hwnd, &wx, &wy, &ww, &wh);
         compute_res_client(g_opt.resolution, ww, wh, 16, 48, &cw, &ch);
         RECT r = { 0, 0, cw, ch };
         AdjustWindowRectEx(&r, (DWORD)style, FALSE, (DWORD)g_orig_exstyle);
@@ -968,10 +1087,11 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
         int py = wy + ((wh > oh) ? (wh - oh) / 2 : 0);
         SetWindowPos(hwnd, z_order, px, py, ow, oh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     } else if (g_opt.display_mode == 1) {
+        g_last_win_mode = 1;
         SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE));
         SetWindowLongA(hwnd, GWL_EXSTYLE, 0);
         int wx, wy, ww, wh, cw, ch;
-        get_work_area(&wx, &wy, &ww, &wh);
+        get_work_area(hwnd, &wx, &wy, &ww, &wh);
         compute_res_client(g_opt.resolution, ww, wh, 0, 0, &cw, &ch);
         int px = wx + ((ww > cw) ? (ww - cw) / 2 : 0);
         int py = wy + ((wh > ch) ? (wh - ch) / 2 : 0);
@@ -981,13 +1101,14 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
         get_monitor_rect(hwnd, &mx, &my, &mw, &mh);
         SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE));
         SetWindowLongA(hwnd, GWL_EXSTYLE, 0);
-        SetWindowPos(hwnd, g_opt.always_on_top ? HWND_TOPMOST : HWND_TOP,
-                     mx, my, mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, z_order, mx, my, mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     } else if (g_opt.display_mode == 3) {
         if (!g_native_fs) {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             SetWindowLongA(hwnd, GWL_STYLE, g_orig_style);
             SetWindowLongA(hwnd, GWL_EXSTYLE, g_orig_exstyle);
-            tap_alt_enter();
+            send_native_alt_enter(hwnd);
             g_native_fs = TRUE;
         }
     }
@@ -1344,6 +1465,7 @@ static void present_to_window(HWND hwnd, HDC target_dc) {
     HDC src_dc = g_frame_dc;
     if (need_compose && g_comp_dc) {
         g_orig_bitblt(g_comp_dc, 0, 0, GAME_W, GAME_H, g_frame_dc, 0, 0, SRCCOPY);
+        GdiFlush();
         if (g_opt.brightness != 0) apply_brightness_to_comp();
         if (g_on_config_screen && !menu_open) {
             fill_solid_rect(g_comp_dc, CFG_OPT_X1, CFG_OPT_Y1, CFG_OPT_X2, CFG_OPT_Y2,
@@ -1358,9 +1480,9 @@ static void present_to_window(HWND hwnd, HDC target_dc) {
             str_copy(fb, sizeof(fb), "FPS: ");
             int_to_str(g_fps_value, nb, sizeof(nb));
             str_cat(fb, sizeof(fb), nb);
-            fill_solid_rect(g_comp_dc, GAME_W - 84, GAME_H - 24, GAME_W - 4, GAME_H - 4, RGB(10, 12, 20));
+            fill_solid_rect(g_comp_dc, GAME_W - 84, 4, GAME_W - 4, 24, RGB(10, 12, 20));
             draw_text_rect(g_comp_dc, g_font_small, RGB(236, 246, 255),
-                           GAME_W - 84, GAME_H - 24, GAME_W - 4, GAME_H - 4, fb, DT_CENTER);
+                           GAME_W - 84, 4, GAME_W - 4, 24, fb, DT_CENTER);
         }
         src_dc = g_comp_dc;
     }
@@ -1415,6 +1537,7 @@ static BOOL WINAPI hook_GetCursorPos(LPPOINT lpPoint) {
     if (cw == GAME_W && ch == GAME_H && ox == 0 && oy == 0) return ok;
     POINT pt = *lpPoint;
     ScreenToClient(g_main_hwnd, &pt);
+    if (pt.x < 0 || pt.x >= cw || pt.y < 0 || pt.y >= ch) return TRUE;
     int gx, gy;
     client_to_game_xy(g_main_hwnd, pt.x, pt.y, &gx, &gy);
     POINT mapped = { gx, gy };
@@ -1484,12 +1607,19 @@ static void adjust_option(HWND hwnd, int delta) {
     present_to_window(hwnd, NULL);
 }
 
+static void stop_key_capture(HWND hwnd) {
+    if (InterlockedExchange(&g_capturing_key, 0) != 0) {
+        KillTimer(hwnd, MGQ_CAPTURE_TIMER_ID);
+    }
+}
+
 static void activate_option(HWND hwnd) {
     if (g_menu_tab == 2) {
         if (g_menu_row < ACT_COUNT) {
             g_capture_act = g_menu_row;
             g_capture_deadline = GetTickCount() + 4000u;
             InterlockedExchange(&g_capturing_key, 1);
+            SetTimer(hwnd, MGQ_CAPTURE_TIMER_ID, 250, NULL);
             present_to_window(hwnd, NULL);
         } else {
             options_reset_controls();
@@ -1510,7 +1640,8 @@ static void activate_option(HWND hwnd) {
 }
 
 static void close_options_menu(HWND hwnd) {
-    InterlockedExchange(&g_capturing_key, 0);
+    stop_key_capture(hwnd);
+    g_dragging_slider = FALSE;
     InterlockedExchange(&g_menu_open, 0);
     options_save();
     g_bars_dirty = TRUE;
@@ -1518,7 +1649,11 @@ static void close_options_menu(HWND hwnd) {
 }
 
 static void open_options_menu(HWND hwnd) {
-    InterlockedExchange(&g_capturing_key, 0);
+    stop_key_capture(hwnd);
+    g_dragging_slider = FALSE;
+    POINT sp;
+    PFN_GetCursorPos pGetCP = g_orig_getcursorpos ? g_orig_getcursorpos : GetCursorPos;
+    if (pGetCP(&sp)) { g_last_hover_sx = sp.x; g_last_hover_sy = sp.y; }
     InterlockedExchange(&g_menu_open, 1);
     int n = tab_row_count(g_menu_tab);
     if (g_menu_row >= n) g_menu_row = 0;
@@ -1528,7 +1663,7 @@ static void open_options_menu(HWND hwnd) {
 static void handle_menu_nav(HWND hwnd, int action) {
     if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
         if (action == PM_CANCEL) {
-            InterlockedExchange(&g_capturing_key, 0);
+            stop_key_capture(hwnd);
             present_to_window(hwnd, NULL);
         }
         return;
@@ -1568,23 +1703,57 @@ static void handle_menu_nav(HWND hwnd, int action) {
     }
 }
 
-/* Trigger an in-game NScripter dialogue mini-button by ID (e.g. 2=WINDOW, 3=SAVE, 4=LOAD, 6=AUTO) */
-static BOOL trigger_mini_button_by_id(HWND hwnd, int target_id) {
+/* Trigger an in-game NScripter dialogue mini-button by ID (e.g. 2=WINDOW, 3=SAVE, 4=LOAD, 6=AUTO).
+ * Guards with *NS_IN_TEXTWAIT and optional ID-3 co-presence so battle/town/Monsterpedia buttons
+ * are never clicked, and dispatches directly to NScripter in 800x600 space without double-remapping. */
+static BOOL trigger_mini_button_by_id(HWND hwnd, int target_id, BOOL require_save_id) {
+    if (*NS_IN_TEXTWAIT == 0) return FALSE;
+    WNDPROC orig = g_orig_wndproc;
+    if (!orig) return FALSE;
     int raw = *NS_BTN_COUNT_PTR;
     if (raw <= 0 || raw > 512) return FALSE;
+    int target_cx = -1, target_cy = -1;
+    BOOL has_save_id = !require_save_id;
     for (int i = 0; i < raw; i++) {
-        if (NS_BTN_ID_ARR[i] == target_id) {
-            int cx = (NS_BTN_X1_ARR[i] + NS_BTN_X2_ARR[i]) / 2;
-            int cy = (NS_BTN_Y1_ARR[i] + NS_BTN_Y2_ARR[i]) / 2;
-            if (cx >= 0 && cx < GAME_W && cy >= 0 && cy < GAME_H) {
-                PostMessageA(hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(cx, cy));
-                PostMessageA(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(cx, cy));
-                PostMessageA(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
-                return TRUE;
-            }
+        int id = NS_BTN_ID_ARR[i];
+        int x1 = NS_BTN_X1_ARR[i], y1 = NS_BTN_Y1_ARR[i];
+        int x2 = NS_BTN_X2_ARR[i], y2 = NS_BTN_Y2_ARR[i];
+        if (x2 <= x1 || y2 <= y1) continue;
+        if (id == 3) has_save_id = TRUE;
+        if (id == target_id && target_cx < 0) {
+            target_cx = (x1 + x2) / 2;
+            target_cy = (y1 + y2) / 2;
         }
     }
-    return FALSE;
+    if (!has_save_id || target_cx < 0 || target_cx >= GAME_W || target_cy < 0 || target_cy >= GAME_H) {
+        return FALSE;
+    }
+    LPARAM lpt = MAKELPARAM(target_cx, target_cy);
+    CallWindowProcA(orig, hwnd, WM_MOUSEMOVE,   0,          lpt);
+    CallWindowProcA(orig, hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lpt);
+    CallWindowProcA(orig, hwnd, WM_LBUTTONUP,   0,          lpt);
+    return TRUE;
+}
+
+static BOOL apply_slider_at_x(HWND hwnd, int gx) {
+    if (!((g_menu_tab == 0 && g_menu_row == 6) || (g_menu_tab == 1 && g_menu_row <= 2))) return FALSE;
+    int gx1 = OPT_PX1 + 356, gx2 = OPT_PX2 - 96;
+    int pct = clamp_i(((gx - gx1) * 100) / (gx2 - gx1), 0, 100);
+    if (g_menu_tab == 0 && g_menu_row == 6) {
+        int br = ((pct * 80) / 100) - 40;
+        int nb = clamp_i(((br + (br >= 0 ? 5 : -5)) / 10) * 10, -40, 40);
+        if (nb == g_opt.brightness) return TRUE;
+        g_opt.brightness = nb;
+    } else {
+        int v = ((pct + 2) / 5) * 5;
+        int *dst = (g_menu_row == 0) ? &g_opt.master_vol : ((g_menu_row == 1) ? &g_opt.bgm_vol : &g_opt.se_vol);
+        if (*dst == v) return TRUE;
+        *dst = v;
+        audio_apply_live();
+    }
+    options_save();
+    present_to_window(hwnd, NULL);
+    return TRUE;
 }
 
 /* =========================================================================
@@ -1607,9 +1776,24 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_MGQ_TOGGLE_FS) {
-        g_opt.display_mode = (g_opt.display_mode == 2) ? 0 : 2;
+        if (g_opt.display_mode == 2 || g_opt.display_mode == 3) {
+            g_opt.display_mode = (g_last_win_mode == 1) ? 1 : 0;
+        } else {
+            g_last_win_mode = (g_opt.display_mode == 1) ? 1 : 0;
+            g_opt.display_mode = 2;
+        }
         apply_display_mode(hwnd, TRUE);
         options_save();
+        return 0;
+    }
+    if (msg == WM_TIMER && wp == MGQ_CAPTURE_TIMER_ID) {
+        if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0 &&
+            (LONG)(GetTickCount() - g_capture_deadline) >= 0) {
+            stop_key_capture(hwnd);
+            present_to_window(hwnd, NULL);
+        } else if (InterlockedCompareExchange(&g_capturing_key, 0, 0) == 0) {
+            KillTimer(hwnd, MGQ_CAPTURE_TIMER_ID);
+        }
         return 0;
     }
     if (msg == WM_MGQ_PAD_MENU) {
@@ -1639,15 +1823,25 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     if (msg == WM_PAINT) {
-        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0 && g_frame_dc) {
-            PAINTSTRUCT ps;
-            HDC hdc = BeginPaint(hwnd, &ps);
-            g_bars_dirty = TRUE;
-            present_to_window(hwnd, hdc);
-            EndPaint(hwnd, &ps);
-            return 0;
+        if (g_frame_dc) {
+            RECT rc;
+            BOOL scaled = (GetClientRect(hwnd, &rc) &&
+                           ((rc.right - rc.left) != GAME_W || (rc.bottom - rc.top) != GAME_H));
+            if (scaled || InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
+                PAINTSTRUCT ps;
+                HDC hdc = BeginPaint(hwnd, &ps);
+                g_bars_dirty = TRUE;
+                present_to_window(hwnd, hdc);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
         }
         g_bars_dirty = TRUE;
+    }
+
+    if ((msg == WM_MOUSEWHEEL || msg == WM_CHAR) &&
+        InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
+        return 0;
     }
 
     if (msg == WM_SETCURSOR) {
@@ -1679,16 +1873,39 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
 
+        if (msg == WM_LBUTTONUP && g_eat_lbuttonup) { g_eat_lbuttonup = FALSE; return 0; }
+        if (msg == WM_RBUTTONUP && g_eat_rbuttonup) { g_eat_rbuttonup = FALSE; return 0; }
+
         if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
+            if (msg == WM_LBUTTONUP) {
+                g_dragging_slider = FALSE;
+                return 0;
+            }
             if (msg == WM_RBUTTONDOWN) {
+                g_dragging_slider = FALSE;
+                g_eat_rbuttonup = TRUE;
                 handle_menu_nav(hwnd, PM_CANCEL);
             } else if (msg == WM_MOUSEMOVE && InterlockedCompareExchange(&g_capturing_key, 0, 0) == 0) {
-                int n = tab_row_count(g_menu_tab);
-                if (gx >= OPT_PX1 + 14 && gx <= OPT_PX2 - 14 && gy >= OPT_LIST_Y1 && gy < OPT_LIST_Y1 + n * OPT_ROW_H) {
-                    int nr = (gy - OPT_LIST_Y1) / OPT_ROW_H;
-                    if (nr != g_menu_row) { g_menu_row = nr; present_to_window(hwnd, NULL); }
+                if (g_dragging_slider && (wp & MK_LBUTTON)) {
+                    apply_slider_at_x(hwnd, gx);
+                    return 0;
                 }
-            } else if (msg == WM_LBUTTONDOWN && InterlockedCompareExchange(&g_capturing_key, 0, 0) == 0) {
+                g_dragging_slider = FALSE;
+                /* Only hover-select rows when the physical screen cursor actually moves,
+                 * so resizing/re-centering the window under a stationary mouse doesn't steal keyboard focus. */
+                POINT sp = { raw_x, raw_y };
+                ClientToScreen(hwnd, &sp);
+                if (sp.x != g_last_hover_sx || sp.y != g_last_hover_sy) {
+                    g_last_hover_sx = sp.x;
+                    g_last_hover_sy = sp.y;
+                    int n = tab_row_count(g_menu_tab);
+                    if (gx >= OPT_PX1 + 14 && gx <= OPT_PX2 - 14 && gy >= OPT_LIST_Y1 && gy < OPT_LIST_Y1 + n * OPT_ROW_H) {
+                        int nr = (gy - OPT_LIST_Y1) / OPT_ROW_H;
+                        if (nr != g_menu_row) { g_menu_row = nr; present_to_window(hwnd, NULL); }
+                    }
+                }
+            } else if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) &&
+                       InterlockedCompareExchange(&g_capturing_key, 0, 0) == 0) {
                 /* Tab clicks */
                 int tab_w = (OPT_PX2 - OPT_PX1 - 24) / 4;
                 if (gy >= OPT_TAB_Y1 && gy <= OPT_TAB_Y2) {
@@ -1705,6 +1922,7 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 /* Close button click */
                 int fy1 = OPT_PY2 - 58;
                 if (gx >= OPT_PX2 - 98 && gx <= OPT_PX2 - 20 && gy >= fy1 + 8 && gy <= OPT_PY2 - 20) {
+                    g_eat_lbuttonup = TRUE;
                     close_options_menu(hwnd);
                     return 0;
                 }
@@ -1712,23 +1930,12 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int n = tab_row_count(g_menu_tab);
                 if (gx >= OPT_PX1 + 14 && gx <= OPT_PX2 - 14 && gy >= OPT_LIST_Y1 && gy < OPT_LIST_Y1 + n * OPT_ROW_H) {
                     g_menu_row = (gy - OPT_LIST_Y1) / OPT_ROW_H;
-                    /* Slider direct click */
+                    /* Slider direct click / drag */
                     if ((g_menu_tab == 0 && g_menu_row == 6) || (g_menu_tab == 1 && g_menu_row <= 2)) {
                         int gx1 = OPT_PX1 + 356, gx2 = OPT_PX2 - 96;
                         if (gx >= gx1 - 6 && gx <= gx2 + 6) {
-                            int pct = clamp_i(((gx - gx1) * 100) / (gx2 - gx1), 0, 100);
-                            if (g_menu_tab == 0 && g_menu_row == 6) {
-                                int br = ((pct * 80) / 100) - 40;
-                                g_opt.brightness = clamp_i(((br + (br >= 0 ? 5 : -5)) / 10) * 10, -40, 40);
-                            } else {
-                                int v = ((pct + 2) / 5) * 5;
-                                if (g_menu_row == 0) g_opt.master_vol = v;
-                                else if (g_menu_row == 1) g_opt.bgm_vol = v;
-                                else g_opt.se_vol = v;
-                                audio_apply_live();
-                            }
-                            options_save();
-                            present_to_window(hwnd, NULL);
+                            g_dragging_slider = TRUE;
+                            apply_slider_at_x(hwnd, gx);
                             return 0;
                         }
                     }
@@ -1746,6 +1953,7 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 present_to_window(hwnd, NULL);
             }
             if (msg == WM_LBUTTONDOWN && over) {
+                g_eat_lbuttonup = TRUE;
                 open_options_menu(hwnd);
                 return 0;
             }
@@ -1760,6 +1968,15 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
         WORD vk = (WORD)wp;
         BOOL first_press = ((lp & 0x40000000L) == 0);
+        BOOL alt_down = (msg == WM_SYSKEYDOWN && (lp & 0x20000000L) != 0);
+        /* Never intercept Alt+F4, Alt+Tab, or Alt+Enter; keep native_fs in sync on Alt+Enter */
+        if (alt_down) {
+            if (vk == VK_RETURN && first_press) {
+                g_native_fs = !g_native_fs;
+                g_opt.display_mode = g_native_fs ? 3 : ((g_last_win_mode == 1) ? 1 : 0);
+            }
+            return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
+        }
         if (g_suppress_repeat_vk) {
             if (vk == g_suppress_repeat_vk && !first_press) return 0;
             if (first_press) g_suppress_repeat_vk = 0;
@@ -1769,14 +1986,14 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!first_press) return 0;
                 if (vk == VK_ESCAPE && g_capture_act != ACT_CANCEL) {
                     g_suppress_repeat_vk = vk;
-                    InterlockedExchange(&g_capturing_key, 0);
+                    stop_key_capture(hwnd);
                     present_to_window(hwnd, NULL);
                     return 0;
                 }
                 if (is_bindable_vk(vk)) {
                     g_suppress_repeat_vk = vk;
                     rebind_action_key(g_capture_act, vk);
-                    InterlockedExchange(&g_capturing_key, 0);
+                    stop_key_capture(hwnd);
                     present_to_window(hwnd, NULL);
                 }
                 return 0;
@@ -1828,21 +2045,24 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             PostMessageA(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), 0);
             return 0;
         }
-        if (first_press && vk == g_opt.keys[ACT_AUTO]) {
-            if (trigger_mini_button_by_id(hwnd, 6)) return 0;
+        if (vk == g_opt.keys[ACT_AUTO] && *NS_IN_TEXTWAIT != 0) {
+            if (!first_press || trigger_mini_button_by_id(hwnd, 6, FALSE)) return 0;
         }
-        if (first_press && vk == g_opt.keys[ACT_HIDE_BOX]) {
-            if (trigger_mini_button_by_id(hwnd, 2)) return 0;
+        if (vk == g_opt.keys[ACT_HIDE_BOX] && *NS_IN_TEXTWAIT != 0) {
+            if (!first_press || trigger_mini_button_by_id(hwnd, 2, FALSE)) return 0;
         }
-        if (first_press && vk == g_opt.keys[ACT_QSAVE]) {
-            if (trigger_mini_button_by_id(hwnd, 3)) return 0;
+        if (vk == g_opt.keys[ACT_QSAVE] && *NS_IN_TEXTWAIT != 0) {
+            if (!first_press || trigger_mini_button_by_id(hwnd, 3, FALSE)) return 0;
         }
-        if (first_press && vk == g_opt.keys[ACT_QLOAD]) {
-            if (trigger_mini_button_by_id(hwnd, 4)) return 0;
+        if (vk == g_opt.keys[ACT_QLOAD] && *NS_IN_TEXTWAIT != 0) {
+            if (!first_press || trigger_mini_button_by_id(hwnd, 4, TRUE)) return 0;
         }
     }
 
     if (msg == WM_KEYUP || msg == WM_SYSKEYUP) {
+        if (msg == WM_SYSKEYUP && (lp & 0x20000000L) != 0) {
+            return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
+        }
         WORD vk = (WORD)wp;
         if (g_suppress_repeat_vk && vk == g_suppress_repeat_vk) {
             g_suppress_repeat_vk = 0;
@@ -1952,16 +2172,6 @@ static void tap_key(WORD vk) {
     send_key(vk, TRUE);
     Sleep(32);
     send_key(vk, FALSE);
-}
-
-static void tap_alt_enter(void) {
-    send_key(VK_MENU, TRUE);
-    Sleep(15);
-    send_key(VK_RETURN, TRUE);
-    Sleep(32);
-    send_key(VK_RETURN, FALSE);
-    Sleep(15);
-    send_key(VK_MENU, FALSE);
 }
 
 static void send_mouse_btn(DWORD flag) {
@@ -2184,7 +2394,11 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
     BOOL was_focused = FALSE;
     BOOL was_in_dialog = FALSE;
     BOOL was_in_textwait = FALSE;
-    BOOL ctrl_down = FALSE;
+    WORD skip_held_vk = 0;
+    BOOL lb_pending = FALSE;
+    BOOL rb_pending = FALSE;
+    DWORD lb_down_tick = 0;
+    DWORD rb_down_tick = 0;
 
     DWORD last_sig = 0;
     BOOL last_was_saveload = FALSE;
@@ -2202,12 +2416,6 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
 
     while (!g_stop && IsWindow(g_main_hwnd)) {
         DWORD now = GetTickCount();
-
-        /* Key-capture timeout check */
-        if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0 && (LONG)(now - g_capture_deadline) >= 0) {
-            InterlockedExchange(&g_capturing_key, 0);
-            PostMessageA(g_main_hwnd, WM_MGQ_REDRAW, 0, 0);
-        }
 
         /* Focus check for Mute When Unfocused */
         HWND fg = GetForegroundWindow();
@@ -2237,10 +2445,11 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         }
 
         if (!connected) {
-            if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
+            if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
             set_cursor_hidden(g_main_hwnd, FALSE);
             prev_btns = 0; suppress_btns = 0; suppress_ls = 0;
             suppress_lt = FALSE; suppress_rt = FALSE;
+            lb_pending = FALSE; rb_pending = FALSE;
             was_focused = FALSE; was_in_dialog = FALSE; was_in_textwait = FALSE;
             Sleep(120);
             continue;
@@ -2260,8 +2469,9 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         }
 
         if (!app_focused) {
-            if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
+            if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
             set_cursor_hidden(g_main_hwnd, FALSE);
+            lb_pending = FALSE; rb_pending = FALSE;
             was_focused = FALSE;
             prev_btns = raw_btns;
             Sleep(50);
@@ -2270,10 +2480,11 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
 
         BOOL in_dialog = (fg != g_main_hwnd);
         if (!was_focused || in_dialog != was_in_dialog) {
-            if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
+            if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
             if (in_dialog) set_cursor_hidden(g_main_hwnd, FALSE);
             suppress_btns = raw_btns; suppress_ls = raw_ls;
             suppress_lt = raw_lt; suppress_rt = raw_rt;
+            lb_pending = FALSE; rb_pending = FALSE;
             rs_up.held = rs_dn.held = rs_lt.held = rs_rt.held = FALSE;
             rs_pgup.held = rs_pgdn.held = FALSE;
             was_focused = TRUE; was_in_dialog = in_dialog;
@@ -2302,27 +2513,43 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         BOOL dir_lt = poll_repeat(&rs_lt, ((btns & XINPUT_GAMEPAD_DPAD_LEFT) != 0)  || ((ls_dirs & 0x04) != 0), now, 240, 90);
         BOOL dir_rt = poll_repeat(&rs_rt, ((btns & XINPUT_GAMEPAD_DPAD_RIGHT) != 0) || ((ls_dirs & 0x08) != 0), now, 240, 90);
 
-        /* LB + RB chord toggles in-game Options Overlay anytime on main window */
-        if (!in_dialog &&
-            (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) && (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) &&
-            (newly_pressed & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER))) {
-            PostMessageA(g_main_hwnd, WM_MGQ_TOGGLE_MENU, 0, 0);
-            prev_btns = btns;
-            Sleep(16);
-            continue;
+        /* LB + RB chord toggles in-game Options Overlay anytime on main window;
+         * give single LB/RB a 64ms chord grace window so hitting LB+RB doesn't misfire LB/RB first. */
+        BOOL lb_fire = FALSE, rb_fire = FALSE;
+        if (!in_dialog) {
+            if ((btns & XINPUT_GAMEPAD_LEFT_SHOULDER) && (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) &&
+                (newly_pressed & (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER))) {
+                lb_pending = FALSE;
+                rb_pending = FALSE;
+                suppress_btns |= (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER);
+                PostMessageA(g_main_hwnd, WM_MGQ_TOGGLE_MENU, 0, 0);
+                prev_btns = btns;
+                Sleep(16);
+                continue;
+            }
+            if (newly_pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) { lb_pending = TRUE; lb_down_tick = now; }
+            if (newly_pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) { rb_pending = TRUE; rb_down_tick = now; }
+            if (lb_pending && (!(btns & XINPUT_GAMEPAD_LEFT_SHOULDER) || (now - lb_down_tick) >= 64u)) {
+                lb_pending = FALSE;
+                lb_fire = TRUE;
+            }
+            if (rb_pending && (!(btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) || (now - rb_down_tick) >= 64u)) {
+                rb_pending = FALSE;
+                rb_fire = TRUE;
+            }
         }
 
         /* When Options Overlay is open, route gamepad cleanly to overlay */
         if (!in_dialog && InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
-            if (ctrl_down) { send_key(VK_CONTROL, FALSE); ctrl_down = FALSE; }
+            if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
             if (dir_up) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_UP, 0);
             if (dir_dn) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_DOWN, 0);
             if (dir_lt) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_LEFT, 0);
             if (dir_rt) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_RIGHT, 0);
             if (newly_pressed & btn_confirm) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_OK, 0);
             if (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_START)) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_CANCEL, 0);
-            if (newly_pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_PREVTAB, 0);
-            if (newly_pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_NEXTTAB, 0);
+            if (lb_fire) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_PREVTAB, 0);
+            if (rb_fire) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_NEXTTAB, 0);
             prev_btns = btns;
             Sleep(16);
             continue;
@@ -2407,7 +2634,10 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 float norm = (mag - (float)STICK_MOUSE_DEADZONE) / (32767.0f - (float)STICK_MOUSE_DEADZONE);
                 if (norm > 1.0f) norm = 1.0f;
                 float mult = STICK_SPEED_MULT[clamp_i(g_opt.stick_speed, 0, 3)];
-                float speed = (lt_held ? 4.5f : 13.0f) * mult;
+                int pox = 0, poy = 0, pow = GAME_W, poh = GAME_H;
+                BOOL has_pr = get_present_rect(g_main_hwnd, &pox, &poy, &pow, &poh, NULL, NULL);
+                float scale = (has_pr && pow > GAME_W) ? ((float)pow / (float)GAME_W) : 1.0f;
+                float speed = (lt_held ? 4.5f : 13.0f) * mult * scale;
                 float curve = norm * norm * speed;
                 accum_x += (rx / mag) * curve;
                 accum_y -= (ry / mag) * curve;
@@ -2420,10 +2650,9 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     PFN_GetCursorPos pGetCP = g_orig_getcursorpos ? g_orig_getcursorpos : GetCursorPos;
                     if (pGetCP(&pt)) {
                         pt.x += dx; pt.y += dy;
-                        RECT rc;
-                        if (GetClientRect(g_main_hwnd, &rc)) {
-                            POINT tl = { rc.left, rc.top };
-                            POINT br = { rc.right - 1, rc.bottom - 1 };
+                        if (has_pr) {
+                            POINT tl = { pox, poy };
+                            POINT br = { pox + pow - 1, poy + poh - 1 };
                             ClientToScreen(g_main_hwnd, &tl);
                             ClientToScreen(g_main_hwnd, &br);
                             if (pt.x < tl.x) pt.x = tl.x;
@@ -2506,12 +2735,12 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 set_cursor_hidden(g_main_hwnd, TRUE);
                 send_mouse_wheel(WHEEL_DELTA);
             }
-            if (newly_pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) {
+            if (lb_fire) {
                 int w_idx = find_btn_by_id(nav, nav_count, 2);
                 if (w_idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[w_idx].cx, nav[w_idx].cy);
                 else tap_key(VK_PRIOR);
             }
-            if (newly_pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) {
+            if (rb_fire) {
                 int a_idx = find_btn_by_id(nav, nav_count, 6);
                 if (a_idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[a_idx].cx, nav[a_idx].cy);
                 else tap_key(VK_NEXT);
@@ -2564,8 +2793,8 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 tap_key(VK_ESCAPE);
             }
             if (newly_pressed & XINPUT_GAMEPAD_Y) send_mouse_wheel(WHEEL_DELTA);
-            if (poll_repeat(&rs_pgup, (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90)) tap_key(VK_PRIOR);
-            if (poll_repeat(&rs_pgdn, (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90)) tap_key(VK_NEXT);
+            if (poll_repeat(&rs_pgup, !lb_pending && (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90) || lb_fire) tap_key(VK_PRIOR);
+            if (poll_repeat(&rs_pgdn, !rb_pending && (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90) || rb_fire) tap_key(VK_NEXT);
         } else {
             if (dir_up) send_mouse_wheel(WHEEL_DELTA);
             if (dir_dn) send_mouse_wheel(-WHEEL_DELTA);
@@ -2584,14 +2813,25 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     tap_key(VK_ESCAPE);
                 }
             }
-            if (poll_repeat(&rs_pgup, (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90)) tap_key(VK_PRIOR);
-            if (poll_repeat(&rs_pgdn, (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90)) tap_key(VK_NEXT);
+            if (poll_repeat(&rs_pgup, !lb_pending && (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90) || lb_fire) tap_key(VK_PRIOR);
+            if (poll_repeat(&rs_pgdn, !rb_pending && (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90) || rb_fire) tap_key(VK_NEXT);
         }
 
         /* Global controls: RT -> Hold Fast Skip; Back/View -> Toggle Windowed Fullscreen */
         WORD skip_vk = g_opt.keys[ACT_SKIP];
-        if (rt_now && !ctrl_down) { send_key(skip_vk, TRUE); ctrl_down = TRUE; }
-        else if (!rt_now && ctrl_down) { send_key(skip_vk, FALSE); ctrl_down = FALSE; }
+        if (rt_now) {
+            if (!skip_held_vk) {
+                send_key(skip_vk, TRUE);
+                skip_held_vk = skip_vk;
+            } else if (skip_held_vk != skip_vk) {
+                send_key(skip_held_vk, FALSE);
+                send_key(skip_vk, TRUE);
+                skip_held_vk = skip_vk;
+            }
+        } else if (skip_held_vk) {
+            send_key(skip_held_vk, FALSE);
+            skip_held_vk = 0;
+        }
 
         if (newly_pressed & XINPUT_GAMEPAD_BACK) {
             PostMessageA(g_main_hwnd, WM_MGQ_TOGGLE_FS, 0, 0);
@@ -2601,7 +2841,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         Sleep(16);
     }
 
-    if (ctrl_down) send_key(g_opt.keys[ACT_SKIP], FALSE);
+    if (skip_held_vk) send_key(skip_held_vk, FALSE);
     return 0;
 }
 
@@ -2620,6 +2860,7 @@ __declspec(dllexport) void WINAPI mgq_pad_init(HWND main_hwnd) {
 
     InitializeCriticalSection(&g_audio_cs);
     zero_mem(g_ds_bufs, sizeof(g_ds_bufs));
+    zero_mem(g_wo_handles, sizeof(g_wo_handles));
 
     g_main_hwnd = main_hwnd;
     g_stop = 0;
