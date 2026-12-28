@@ -195,10 +195,15 @@ static BOOL ensure_real_nsogg2(void) {
     char path[MAX_PATH + 32];
     if (g_game_dir[0]) {
         join_path(path, sizeof(path), g_game_dir, "nsogg2.dll");
-        g_real = LoadLibraryA(path);
+        HMODULE h = LoadLibraryA(path);
+        if (h == g_hinst) { FreeLibrary(h); h = NULL; }
+        g_real = h;
     }
-    if (!g_real) g_real = LoadLibraryA(".\\nsogg2.dll");
-    if (!g_real) g_real = LoadLibraryA("nsogg2.dll");
+    if (!g_real) {
+        HMODULE h = LoadLibraryA(".\\nsogg2.dll");
+        if (h == g_hinst) { FreeLibrary(h); h = NULL; }
+        g_real = h;
+    }
     if (!g_real) return FALSE;
 
     p_Initialize    = (PFN_Initialize)(void *)GetProcAddress(g_real, "Initialize");
@@ -245,22 +250,33 @@ static BOOL apply_exe_delta(void) {
         return FALSE;
     }
     uint32_t count = read_u32(dbuf + 4);
+    /* Pass 1: validate every chunk before touching mon_que.exe memory (atomic all-or-nothing) */
     DWORD pos = 8;
     BOOL ok = TRUE;
     for (uint32_t i = 0; i < count; i++) {
-        if (pos + 8 > dlen) { ok = FALSE; break; }
+        if (8u > dlen - pos) { ok = FALSE; break; }
         uint32_t va  = read_u32(dbuf + pos);
         uint32_t len = read_u32(dbuf + pos + 4);
         pos += 8;
-        if (pos + len > dlen || va < 0x400000u || va + len > 0x782000u) {
-            ok = FALSE;
-            break;
-        }
-        if (!patch_mem((uintptr_t)va, dbuf + pos, len)) {
+        if (len > dlen - pos || va < 0x400000u || va > 0x782000u || len > 0x782000u - va) {
             ok = FALSE;
             break;
         }
         pos += len;
+    }
+    /* Pass 2: apply validated chunks */
+    if (ok) {
+        pos = 8;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t va  = read_u32(dbuf + pos);
+            uint32_t len = read_u32(dbuf + pos + 4);
+            pos += 8;
+            if (!patch_mem((uintptr_t)va, dbuf + pos, len)) {
+                ok = FALSE;
+                break;
+            }
+            pos += len;
+        }
     }
     VirtualFree(dbuf, 0, MEM_RELEASE);
     return ok;
@@ -307,6 +323,12 @@ static BOOL ensure_patched_nscript(void) {
         return FALSE;
     }
 
+    if (out_size == 0 || out_size > (64u * 1024u * 1024u)) {
+        VirtualFree(sbuf, 0, MEM_RELEASE);
+        VirtualFree(dbuf, 0, MEM_RELEASE);
+        return FALSE;
+    }
+
     unsigned char *obuf = (unsigned char *)VirtualAlloc(NULL, out_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!obuf) {
         VirtualFree(sbuf, 0, MEM_RELEASE);
@@ -322,19 +344,19 @@ static BOOL ensure_patched_nscript(void) {
         unsigned char tag = dbuf[dpos++];
         if (tag == 0) {
             /* COPY from original nscript.dat */
-            if (dpos + 8 > dlen) { ok = FALSE; break; }
+            if (8u > dlen - dpos) { ok = FALSE; break; }
             uint32_t soff = read_u32(dbuf + dpos);
             uint32_t clen = read_u32(dbuf + dpos + 4);
             dpos += 8;
-            if (soff + clen > slen || opos + clen > out_size) { ok = FALSE; break; }
+            if (soff > slen || clen > slen - soff || clen > out_size - opos) { ok = FALSE; break; }
             copy_mem(obuf + opos, sbuf + soff, clen);
             opos += clen;
         } else if (tag == 1) {
             /* INSERT literal bytes */
-            if (dpos + 4 > dlen) { ok = FALSE; break; }
+            if (4u > dlen - dpos) { ok = FALSE; break; }
             uint32_t ilen = read_u32(dbuf + dpos);
             dpos += 4;
-            if (dpos + ilen > dlen || opos + ilen > out_size) { ok = FALSE; break; }
+            if (ilen > dlen - dpos || ilen > out_size - opos) { ok = FALSE; break; }
             copy_mem(obuf + opos, dbuf + dpos, ilen);
             dpos += ilen;
             opos += ilen;
@@ -418,7 +440,16 @@ __declspec(dllexport) int __cdecl Initialize(uintptr_t arg) {
 
 #define DEFINE_OGG_FWD(name) \
     __declspec(dllexport) __attribute__((naked)) void __cdecl name(void) { \
-        __asm__ __volatile__("jmp *%0" : : "m"(p_##name)); \
+        __asm__ __volatile__( \
+            "movl %0, %%eax\n\t" \
+            "testl %%eax, %%eax\n\t" \
+            "jz 1f\n\t" \
+            "jmp *%%eax\n\t" \
+            "1:\n\t" \
+            "xorl %%eax, %%eax\n\t" \
+            "ret\n\t" \
+            : : "m"(p_##name) \
+        ); \
     }
 
 DEFINE_OGG_FWD(Finalize)

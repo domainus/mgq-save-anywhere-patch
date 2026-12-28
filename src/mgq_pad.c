@@ -617,6 +617,8 @@ static void options_load(void) {
     buf[rd] = 0;
 
     BOOL has_gamepad = FALSE;
+    unsigned int loaded_keys_mask = 0;
+    unsigned int loaded_pad_mask = 0;
     char section[32];
     section[0] = 0;
     char *p = buf;
@@ -650,7 +652,17 @@ static void options_load(void) {
             for (int i = 0; i < ACT_COUNT; i++) {
                 if (str_eq_ci(k, ACTION_INI_KEYS[i])) {
                     WORD vk = name_to_vk(v);
-                    if (vk && is_bindable_vk(vk)) g_opt.keys[i] = vk;
+                    if (vk && is_bindable_vk(vk)) {
+                        int dup = -1;
+                        for (int j = 0; j < ACT_COUNT; j++) {
+                            if (j != i && g_opt.keys[j] == vk) { dup = j; break; }
+                        }
+                        if (dup < 0 || (loaded_keys_mask & (1u << dup)) == 0) {
+                            if (dup >= 0) g_opt.keys[dup] = g_opt.keys[i];
+                            g_opt.keys[i] = vk;
+                            loaded_keys_mask |= (1u << i);
+                        }
+                    }
                     break;
                 }
             }
@@ -659,8 +671,16 @@ static void options_load(void) {
                 if (str_eq_ci(k, PAD_ACT_INI_KEYS[i])) {
                     DWORD bit = name_to_pad_bit(v);
                     if (is_bindable_pad_bit(bit)) {
-                        g_opt.pad_btns[i] = bit;
-                        has_gamepad = TRUE;
+                        int dup = -1;
+                        for (int j = 0; j < PACT_COUNT; j++) {
+                            if (j != i && g_opt.pad_btns[j] == bit) { dup = j; break; }
+                        }
+                        if (dup < 0 || (loaded_pad_mask & (1u << dup)) == 0) {
+                            if (dup >= 0) g_opt.pad_btns[dup] = g_opt.pad_btns[i];
+                            g_opt.pad_btns[i] = bit;
+                            loaded_pad_mask |= (1u << i);
+                            has_gamepad = TRUE;
+                        }
                     }
                     break;
                 }
@@ -745,15 +765,21 @@ static PFN_DSBufSetVol g_orig_dsb_setvol    = NULL;
 static ULONG WINAPI hook_dsb_release(void *self);
 
 static BOOL addr_in_module(void *addr, const char *mod_name) {
-    HMODULE hm = GetModuleHandleA(mod_name);
-    if (!hm) return FALSE;
-    const unsigned char *base = (const unsigned char *)hm;
-    if (base[0] != 'M' || base[1] != 'Z') return FALSE;
-    DWORD pe_off = *(const DWORD *)(base + 0x3C);
-    DWORD img_sz = *(const DWORD *)(base + pe_off + 0x50);
-    uintptr_t a = (uintptr_t)addr;
-    uintptr_t b = (uintptr_t)base;
-    return (a >= b && a < b + img_sz);
+    /* Resolve exact owning module from code address so dll\nsogg2.dll proxy never masks .\nsogg2.dll */
+    HMODULE hm = NULL;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCSTR)addr, &hm) || !hm) {
+        return FALSE;
+    }
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(hm, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return FALSE;
+    const char *base = path;
+    for (DWORD i = 0; i < n; i++) {
+        if (path[i] == '\\' || path[i] == '/') base = path + i + 1;
+    }
+    return str_eq_ci(base, mod_name);
 }
 
 static int effective_audio_pct(int is_bgm) {
@@ -988,12 +1014,15 @@ static HRESULT WINAPI hook_dsb_play(void *self, DWORD r1, DWORD prio, DWORD flag
 }
 
 static HRESULT WINAPI hook_dsb_setvol(void *self, LONG vol) {
-    int is_bgm = 0;
+    void *ret_addr = __builtin_return_address(0);
+    int caller_bgm = addr_in_module(ret_addr, "nsogg2.dll") ? 1 : 0;
+    int is_bgm = caller_bgm;
     BOOL found = FALSE;
     EnterCriticalSection(&g_audio_cs);
     for (int i = 0; i < MAX_DS_BUFS; i++) {
         if (g_ds_bufs[i].buf == self) {
             g_ds_bufs[i].raw_vol = vol;
+            if (caller_bgm) g_ds_bufs[i].is_bgm = 1;
             is_bgm = g_ds_bufs[i].is_bgm;
             found = TRUE;
             break;
@@ -1004,7 +1033,7 @@ static HRESULT WINAPI hook_dsb_setvol(void *self, LONG vol) {
         if (is_primary_ds_buf(self)) {
             return g_orig_dsb_setvol(self, vol);
         }
-        ds_track_buf(self, 0);
+        ds_track_buf(self, is_bgm);
         EnterCriticalSection(&g_audio_cs);
         for (int i = 0; i < MAX_DS_BUFS; i++) {
             if (g_ds_bufs[i].buf == self) { g_ds_bufs[i].raw_vol = vol; break; }
@@ -1123,13 +1152,14 @@ static int g_fps_value = 60;
 static volatile LONG g_menu_open = 0;
 static volatile LONG g_capturing_key = 0;
 static volatile LONG g_capturing_pad = 0;
+static volatile LONG g_capture_pad_gen = 0;
 static int g_menu_tab = 0;     /* 0=Graphics, 1=Audio, 2=Keys, 3=Gamepad, 4=Gameplay */
 static int g_menu_row = 0;
 static int g_capture_act = 0;
 static int g_capture_pad_act = 0;
 static DWORD g_capture_deadline = 0;
 static int g_capture_last_secs = 0;
-static WORD g_suppress_repeat_vk = 0;
+static volatile LONG g_suppress_repeat_vk = 0;
 static BOOL g_eat_next_char = FALSE;
 static BOOL g_eat_lbuttonup = FALSE;
 static BOOL g_eat_rbuttonup = FALSE;
@@ -1337,6 +1367,8 @@ static BOOL set_native_fullscreen(HWND hwnd, BOOL enable) {
     return g_native_fs;
 }
 
+static HWND g_gpu_child;
+
 static void apply_display_mode(HWND hwnd, BOOL force) {
     if (!hwnd || !IsWindow(hwnd)) return;
     if (!g_orig_style) {
@@ -1359,9 +1391,10 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
     }
 
     HWND z_order = g_opt.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST;
+    LONG clip_flag = (g_gpu_child && IsWindow(g_gpu_child)) ? WS_CLIPCHILDREN : 0;
     if (g_opt.display_mode == 0) {
         g_last_win_mode = 0;
-        LONG style = g_orig_style;
+        LONG style = g_orig_style | clip_flag;
         if (g_opt.resizable_window) style |= (WS_THICKFRAME | WS_MAXIMIZEBOX);
         else style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
         SetWindowLongA(hwnd, GWL_STYLE, style);
@@ -1378,7 +1411,7 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
         SetWindowPos(hwnd, z_order, px, py, ow, oh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     } else if (g_opt.display_mode == 1) {
         g_last_win_mode = 1;
-        SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE));
+        SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE) | clip_flag);
         SetWindowLongA(hwnd, GWL_EXSTYLE, 0);
         int wx, wy, ww, wh, cw, ch;
         get_work_area(hwnd, &wx, &wy, &ww, &wh);
@@ -1389,7 +1422,7 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
     } else if (g_opt.display_mode == 2) {
         int mx, my, mw, mh;
         get_monitor_rect(hwnd, &mx, &my, &mw, &mh);
-        SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE));
+        SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE) | clip_flag);
         SetWindowLongA(hwnd, GWL_EXSTYLE, 0);
         SetWindowPos(hwnd, z_order, mx, my, mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     } else if (g_opt.display_mode == 3) {
@@ -1405,7 +1438,7 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
         if (!g_native_fs) {
             int mx, my, mw, mh;
             get_monitor_rect(hwnd, &mx, &my, &mw, &mh);
-            SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE));
+            SetWindowLongA(hwnd, GWL_STYLE, (LONG)(WS_POPUP | WS_VISIBLE) | clip_flag);
             SetWindowLongA(hwnd, GWL_EXSTYLE, 0);
             SetWindowPos(hwnd, z_order, mx, my, mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         }
@@ -1469,11 +1502,13 @@ static HWND mgq_gpu_ensure_child(HWND parent, int cw, int ch) {
             return NULL;
         }
     }
-    if (!g_gpu_child) {
+    {
         LONG st = GetWindowLongA(parent, GWL_STYLE);
         if ((st & WS_CLIPCHILDREN) == 0) {
             SetWindowLongA(parent, GWL_STYLE, st | WS_CLIPCHILDREN);
         }
+    }
+    if (!g_gpu_child) {
         g_gpu_child = CreateWindowExA(
             0, MGQ_SCALER_CLASS, "",
             WS_CHILD | WS_DISABLED,
@@ -2042,12 +2077,12 @@ static void get_row_info(int tab, int row, char *label, int lcap, char *val, int
         if (row == 0) {
             str_copy(label, lcap, "Controller Preset");
             str_copy(val, vcap, PAD_PRESETS[current_pad_preset()]);
-            str_copy(help, hcap, "Quickly switch between Xbox (A=OK) and Nintendo (B=OK) button layouts.");
+            str_copy(help, hcap, "Switch between Xbox (A=OK) and Nintendo (B=OK) presets.");
         } else if (row <= PACT_COUNT) {
             int pact = row - 1;
             str_copy(label, lcap, PAD_ACT_NAMES[pact]);
             pad_bit_to_name(g_opt.pad_btns[pact], val, vcap);
-            str_copy(help, hcap, "Press Enter / Click / Confirm to rebind this button. LB+RB opens Options.");
+            str_copy(help, hcap, "Press Enter/Click/Confirm to rebind. LB+RB opens Options.");
         } else {
             str_copy(label, lcap, "Reset Gamepad to Default");
             str_copy(help, hcap, "Restore all controller button bindings to the Xbox default layout.");
@@ -2067,11 +2102,11 @@ static void get_row_info(int tab, int row, char *label, int lcap, char *val, int
             case 2:
                 str_copy(label, lcap, "Quick-Save Chord (Mod+OK/Back)");
                 str_copy(val, vcap, g_opt.qsave_chord ? "On" : "Off");
-                str_copy(help, hcap, "Enable Mod+Confirm (Quick-Save) and Mod+Cancel/Confirm2 (Quick-Load).");
+                str_copy(help, hcap, "Mod+Confirm quick-saves; Mod+Cancel/Confirm2 quick-loads.");
                 break;
             case 3:
                 str_copy(label, lcap, "Reset All Options to Default");
-                str_copy(help, hcap, "Restore Graphics, Audio, Keys, Gamepad, and Gameplay settings to defaults.");
+                str_copy(help, hcap, "Restore all Graphics, Audio, Keys, Gamepad & Gameplay defaults.");
                 break;
         }
     }
@@ -2181,7 +2216,7 @@ static void render_options_overlay(HDC dc) {
     int fy1 = OPT_PY2 - 58;
     fill_solid_rect(dc, OPT_PX1 + 12, fy1, OPT_PX2 - 12, OPT_PY2 - 12, RGB(12, 16, 30));
     draw_box_border(dc, OPT_PX1 + 12, fy1, OPT_PX2 - 12, OPT_PY2 - 12, RGB(70, 82, 116));
-    draw_text_rect(dc, g_font_small, RGB(224, 232, 248), OPT_PX1 + 22, fy1 + 2, OPT_PX2 - 110, fy1 + 24, cur_help, DT_LEFT);
+    draw_text_rect(dc, g_font_small, RGB(224, 232, 248), OPT_PX1 + 22, fy1 + 2, OPT_PX2 - 110, fy1 + 24, cur_help, DT_LEFT | DT_END_ELLIPSIS);
     {
         char opt_key[16], footer[128];
         vk_to_name(g_opt.keys[ACT_OPTIONS], opt_key, sizeof(opt_key));
@@ -2192,7 +2227,7 @@ static void render_options_overlay(HDC dc) {
         str_cat(footer, sizeof(footer), opt_key);
         str_cat(footer, sizeof(footer), ": Save & Close");
         draw_text_rect(dc, g_font_small, RGB(148, 164, 198), OPT_PX1 + 22, fy1 + 22, OPT_PX2 - 110, OPT_PY2 - 14,
-                       footer, DT_LEFT);
+                       footer, DT_LEFT | DT_END_ELLIPSIS);
     }
 
     /* Close button */
@@ -2387,28 +2422,33 @@ static BOOL WINAPI hook_GetCursorPos(LPPOINT lpPoint) {
 
 static SHORT WINAPI hook_GetAsyncKeyState(int vKey) {
     if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) return 0;
-    if (vKey == VK_CONTROL) return g_orig_getasynckey((int)g_opt.keys[ACT_SKIP]);
-    if (vKey == VK_RETURN)  return g_orig_getasynckey((int)g_opt.keys[ACT_ADVANCE]);
-    if (vKey == VK_ESCAPE)  return g_orig_getasynckey((int)g_opt.keys[ACT_CANCEL]);
-    if (vKey == VK_PRIOR)   return g_orig_getasynckey((int)g_opt.keys[ACT_BACKLOG_UP]);
-    if (vKey == VK_NEXT)    return g_orig_getasynckey((int)g_opt.keys[ACT_SCROLL_DN]);
-    if (vKey == (int)g_opt.keys[ACT_OPTIONS] ||
-        vKey == (int)g_opt.keys[ACT_FULLSCREEN]) {
-        return 0;
-    }
-    if (vKey == VK_SPACE) {
-        for (int i = 0; i < ACT_COUNT; i++) {
-            if (i != ACT_ADVANCE && g_opt.keys[i] == VK_SPACE) return 0;
+    int eff_vk = vKey;
+    if      (vKey == VK_CONTROL) eff_vk = (int)g_opt.keys[ACT_SKIP];
+    else if (vKey == VK_RETURN)  eff_vk = (int)g_opt.keys[ACT_ADVANCE];
+    else if (vKey == VK_ESCAPE)  eff_vk = (int)g_opt.keys[ACT_CANCEL];
+    else if (vKey == VK_PRIOR)   eff_vk = (int)g_opt.keys[ACT_BACKLOG_UP];
+    else if (vKey == VK_NEXT)    eff_vk = (int)g_opt.keys[ACT_SCROLL_DN];
+    else {
+        if (vKey == (int)g_opt.keys[ACT_OPTIONS] ||
+            vKey == (int)g_opt.keys[ACT_FULLSCREEN]) {
+            return 0;
+        }
+        if (vKey == VK_SPACE) {
+            for (int i = 0; i < ACT_COUNT; i++) {
+                if (i != ACT_ADVANCE && g_opt.keys[i] == VK_SPACE) return 0;
+            }
+        }
+        if (*NS_IN_TEXTWAIT != 0 &&
+            (vKey == (int)g_opt.keys[ACT_AUTO] ||
+             vKey == (int)g_opt.keys[ACT_HIDE_BOX] ||
+             vKey == (int)g_opt.keys[ACT_QSAVE] ||
+             vKey == (int)g_opt.keys[ACT_QLOAD])) {
+            return 0;
         }
     }
-    if (*NS_IN_TEXTWAIT != 0 &&
-        (vKey == (int)g_opt.keys[ACT_AUTO] ||
-         vKey == (int)g_opt.keys[ACT_HIDE_BOX] ||
-         vKey == (int)g_opt.keys[ACT_QSAVE] ||
-         vKey == (int)g_opt.keys[ACT_QLOAD])) {
-        return 0;
-    }
-    return g_orig_getasynckey(vKey);
+    LONG sup = InterlockedCompareExchange(&g_suppress_repeat_vk, 0, 0);
+    if (sup != 0 && eff_vk == (int)sup) return 0;
+    return g_orig_getasynckey(eff_vk);
 }
 
 /* =========================================================================
@@ -2490,6 +2530,7 @@ static BOOL is_capturing_any(void) {
 static void stop_all_capture(HWND hwnd) {
     LONG k = InterlockedExchange(&g_capturing_key, 0);
     LONG p = InterlockedExchange(&g_capturing_pad, 0);
+    if (p != 0) InterlockedIncrement(&g_capture_pad_gen);
     if (k != 0 || p != 0) {
         KillTimer(hwnd, MGQ_CAPTURE_TIMER_ID);
     }
@@ -2520,6 +2561,7 @@ static void activate_option(HWND hwnd) {
             g_capture_deadline = GetTickCount() + 4000u;
             g_capture_last_secs = 4;
             InterlockedExchange(&g_capturing_key, 0);
+            InterlockedIncrement(&g_capture_pad_gen);
             InterlockedExchange(&g_capturing_pad, 1);
             SetTimer(hwnd, MGQ_CAPTURE_TIMER_ID, 200, NULL);
             present_to_window(hwnd, NULL);
@@ -2717,7 +2759,8 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_MGQ_PAD_CAPTURED) {
-        if (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0) {
+        if (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0 &&
+            (LONG)lp == InterlockedCompareExchange(&g_capture_pad_gen, 0, 0)) {
             DWORD bit = (DWORD)wp;
             if (is_bindable_pad_bit(bit)) {
                 rebind_pad_action(g_capture_pad_act, bit);
@@ -2753,16 +2796,20 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_eat_lbuttonup = FALSE;
         g_eat_rbuttonup = FALSE;
         g_eat_next_char = FALSE;
-        g_suppress_repeat_vk = 0;
+        InterlockedExchange(&g_suppress_repeat_vk, 0);
         if (was_cap) present_to_window(hwnd, NULL);
         return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
     }
     if (msg == WM_COMMAND) {
         WORD cmd = LOWORD(wp);
         if (cmd == 0x9C5Du || cmd == 0x9C42u || cmd == 0x9C43u) {
+            mgq_gpu_hide();
             LRESULT res = orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : 0;
             g_native_fs = ns_is_native_fs();
             g_opt.display_mode = g_native_fs ? 3 : ((g_last_win_mode == 1) ? 1 : 0);
+            if (!g_native_fs) {
+                apply_display_mode(hwnd, TRUE);
+            }
             g_bars_dirty = TRUE;
             return res;
         }
@@ -2942,14 +2989,17 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
         }
         g_eat_next_char = FALSE;
-        if (g_suppress_repeat_vk) {
-            if (vk == g_suppress_repeat_vk && !first_press) { g_eat_next_char = TRUE; return 0; }
-            if (first_press) g_suppress_repeat_vk = 0;
+        {
+            LONG sup = InterlockedCompareExchange(&g_suppress_repeat_vk, 0, 0);
+            if (sup) {
+                if ((LONG)vk == sup && !first_press) { g_eat_next_char = TRUE; return 0; }
+                if (first_press) InterlockedExchange(&g_suppress_repeat_vk, 0);
+            }
         }
         if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
             if (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0) {
                 if (first_press && vk == VK_ESCAPE) {
-                    g_suppress_repeat_vk = vk;
+                    InterlockedExchange(&g_suppress_repeat_vk, (LONG)vk);
                     stop_all_capture(hwnd);
                     present_to_window(hwnd, NULL);
                 }
@@ -2958,13 +3008,13 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
                 if (!first_press) return 0;
                 if (vk == VK_ESCAPE && g_capture_act != ACT_CANCEL) {
-                    g_suppress_repeat_vk = vk;
+                    InterlockedExchange(&g_suppress_repeat_vk, (LONG)vk);
                     stop_all_capture(hwnd);
                     present_to_window(hwnd, NULL);
                     return 0;
                 }
                 if (is_bindable_vk(vk)) {
-                    g_suppress_repeat_vk = vk;
+                    InterlockedExchange(&g_suppress_repeat_vk, (LONG)vk);
                     rebind_action_key(g_capture_act, vk);
                     stop_all_capture(hwnd);
                     present_to_window(hwnd, NULL);
@@ -2979,7 +3029,8 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (first_press) handle_menu_nav(hwnd, PM_OK);
             } else if (vk == VK_ESCAPE || vk == g_opt.keys[ACT_OPTIONS]) {
                 if (first_press) {
-                    g_suppress_repeat_vk = vk;
+                    InterlockedExchange(&g_suppress_repeat_vk, (LONG)vk);
+                    g_eat_next_char = TRUE;
                     handle_menu_nav(hwnd, PM_CANCEL);
                 }
             } else if (vk == 'Q' || vk == VK_PRIOR) {
@@ -3048,8 +3099,8 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
         }
         WORD vk = (WORD)wp;
-        if (g_suppress_repeat_vk && vk == g_suppress_repeat_vk) {
-            g_suppress_repeat_vk = 0;
+        if (InterlockedCompareExchange(&g_suppress_repeat_vk, 0, 0) == (LONG)vk) {
+            InterlockedExchange(&g_suppress_repeat_vk, 0);
             return 0;
         }
         if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) return 0;
@@ -3378,6 +3429,18 @@ static BOOL pad_action_held(DWORD bit, DWORD all_btns, BOOL lb_pending, BOOL rb_
     return (all_btns & bit) != 0;
 }
 
+static BOOL xinput_state_active(const MGQ_XINPUT_STATE *st) {
+    if (!st) return FALSE;
+    if (st->Gamepad.wButtons != 0) return TRUE;
+    if (st->Gamepad.bLeftTrigger > XINPUT_TRIGGER_THRESHOLD) return TRUE;
+    if (st->Gamepad.bRightTrigger > XINPUT_TRIGGER_THRESHOLD) return TRUE;
+    if (iabs32((int)st->Gamepad.sThumbLX) > STICK_NAV_DEADZONE ||
+        iabs32((int)st->Gamepad.sThumbLY) > STICK_NAV_DEADZONE) return TRUE;
+    if (iabs32((int)st->Gamepad.sThumbRX) > STICK_MOUSE_DEADZONE ||
+        iabs32((int)st->Gamepad.sThumbRY) > STICK_MOUSE_DEADZONE) return TRUE;
+    return FALSE;
+}
+
 static DWORD WINAPI pad_thread_proc(LPVOID param) {
     (void)param;
     PFN_XInputGetState pGetState = load_xinput();
@@ -3401,6 +3464,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
     BOOL pad_cap_active = FALSE;
     BOOL pad_cap_wait_rel = FALSE;
     BOOL pad_cap_sent = FALSE;
+    LONG last_cap_gen = 0;
 
     DWORD last_sig = 0;
     BOOL last_was_saveload = FALSE;
@@ -3437,12 +3501,44 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         MGQ_XINPUT_STATE st;
         BOOL connected = FALSE;
         if (active_slot >= 0) {
-            if (pGetState((DWORD)active_slot, &st) == ERROR_SUCCESS) connected = TRUE;
-            else active_slot = -1;
+            if (pGetState((DWORD)active_slot, &st) == ERROR_SUCCESS) {
+                connected = TRUE;
+                /* If active controller is idle, seamlessly hand off to any other active slot (e.g. docked Steam Deck + external pad) */
+                if (!xinput_state_active(&st)) {
+                    for (int i = 0; i < 4; i++) {
+                        if (i == active_slot) continue;
+                        MGQ_XINPUT_STATE alt;
+                        if (pGetState((DWORD)i, &alt) == ERROR_SUCCESS && xinput_state_active(&alt)) {
+                            active_slot = i;
+                            st = alt;
+                            prev_btns = 0; prev_all = 0; prev_raw_all = 0;
+                            suppress_btns = 0; suppress_ls = 0;
+                            suppress_lt = FALSE; suppress_rt = FALSE;
+                            lb_pending = FALSE; rb_pending = FALSE;
+                            rs_up.held = rs_dn.held = rs_lt.held = rs_rt.held = FALSE;
+                            rs_pgup.held = rs_pgdn.held = FALSE;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                active_slot = -1;
+            }
         }
         if (!connected) {
+            int fallback = -1;
+            MGQ_XINPUT_STATE fallback_st;
             for (int i = 0; i < 4; i++) {
-                if (pGetState((DWORD)i, &st) == ERROR_SUCCESS) { active_slot = i; connected = TRUE; break; }
+                MGQ_XINPUT_STATE tmp;
+                if (pGetState((DWORD)i, &tmp) == ERROR_SUCCESS) {
+                    if (xinput_state_active(&tmp)) {
+                        active_slot = i; st = tmp; connected = TRUE; break;
+                    }
+                    if (fallback < 0) { fallback = i; fallback_st = tmp; }
+                }
+            }
+            if (!connected && fallback >= 0) {
+                active_slot = fallback; st = fallback_st; connected = TRUE;
             }
         }
 
@@ -3519,9 +3615,13 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
 
         /* Live controller button capture for the Gamepad rebinding tab */
         if (!in_dialog && InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0) {
+            LONG cur_gen = InterlockedCompareExchange(&g_capture_pad_gen, 0, 0);
             if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
             lb_pending = FALSE; rb_pending = FALSE;
-            if (!pad_cap_active) {
+            rs_up.held = rs_dn.held = rs_lt.held = rs_rt.held = FALSE;
+            rs_pgup.held = rs_pgdn.held = FALSE;
+            if (!pad_cap_active || cur_gen != last_cap_gen) {
+                last_cap_gen = cur_gen;
                 pad_cap_active = TRUE;
                 pad_cap_sent = FALSE;
                 pad_cap_wait_rel = ((raw_all & MGQ_PAD_BINDABLE_MASK) != 0);
@@ -3540,7 +3640,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                         if (picked == MGQ_PAD_LT) suppress_lt = TRUE;
                         if (picked == MGQ_PAD_RT) suppress_rt = TRUE;
                         pad_cap_sent = TRUE;
-                        PostMessageA(g_main_hwnd, WM_MGQ_PAD_CAPTURED, (WPARAM)picked, 0);
+                        PostMessageA(g_main_hwnd, WM_MGQ_PAD_CAPTURED, (WPARAM)picked, (LPARAM)cur_gen);
                     }
                 }
             }
@@ -3598,6 +3698,9 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 rb_pending = FALSE;
                 rb_fire = TRUE;
             }
+        } else {
+            lb_fire = (newly_pressed & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
+            rb_fire = (newly_pressed & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
         }
 
         BOOL act_confirm    = pad_action_edge(p_confirm,    newly_all, lb_fire, rb_fire);
@@ -3616,14 +3719,15 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         /* When Options Overlay is open, route gamepad cleanly to overlay */
         if (!in_dialog && InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
             if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
+            rs_pgup.held = rs_pgdn.held = FALSE;
             if (dir_up) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_UP, 0);
             if (dir_dn) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_DOWN, 0);
             if (dir_lt) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_LEFT, 0);
             if (dir_rt) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_RIGHT, 0);
             if (act_confirm) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_OK, 0);
             if (act_cancel || act_menu) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_CANCEL, 0);
-            if (lb_fire) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_PREVTAB, 0);
-            if (rb_fire) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_NEXTTAB, 0);
+            if (act_hide_pgup) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_PREVTAB, 0);
+            if (act_auto_pgdn) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_NEXTTAB, 0);
             prev_raw_all = raw_all;
             prev_all = all_btns;
             prev_btns = btns;
@@ -3749,6 +3853,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         }
 
         if (in_textwait) {
+            rs_pgup.held = rs_pgdn.held = FALSE;
             if (g_opt.qsave_chord && mod_held && act_confirm) {
                 dialogue_mini_active = FALSE; using_free_cursor = FALSE;
                 int s_idx = find_btn_by_id(nav, nav_count, 3);
@@ -3972,10 +4077,11 @@ __declspec(dllexport) void WINAPI mgq_pad_init(HWND main_hwnd) {
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)hinst;
-    (void)reserved;
     if (reason == DLL_PROCESS_DETACH) {
         g_stop = 1;
-        mgq_gpu_shutdown_backends();
+        if (!reserved) {
+            mgq_gpu_shutdown_backends();
+        }
     }
     return TRUE;
 }
