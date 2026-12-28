@@ -77,27 +77,33 @@ Held digital buttons, analog Left Stick directions, and LT/RT are automatically 
 
 ---
 
-## Installation
+## Installation (Drag & Drop)
 
 ### Prerequisites
 - MGQ Part 3 (`もんむす・くえすと！終章`) with **RogueTranslations Complete Updated Patch v1.1** installed (optional: Parts 1 & 2 `arc.nsa` / `arc1.nsa` copied in and combined via *Extras → Convert*).
-- Python 3.10+.
+
+### Drag & Drop Install (Recommended — No Python Required)
+1. Download `MGQ-Save-Anywhere-Patch-v6.5.0-DragAndDrop.zip` from the [latest release](https://github.com/domainus/mgq-save-anywhere-patch/releases/latest).
+2. Extract all files directly into your MGQ folder (`もんむす・くえすと！終章`, beside `mon_que.exe` and `nscript.dat`), allowing the 18 English `system/*.jpg` button overrides when prompted.
+3. Launch `mon_que.exe` normally — works on Windows, Proton, Steam Deck, and SteamOS with **no Python** and **no launch options** required:
+   - `mon_que.exe` loads `dll\nsogg2.dll` natively before reading `nscript.dat`, forwards all audio calls to your untouched `nsogg2.dll`, applies all 9 binary hooks & font/localization fixes in RAM, builds a cached CRC32-verified `dll\nsc.dat` on first launch (leaving `nscript.dat` untouched), and loads `mgq_pad.dll`.
+   - Open **Options** anytime with **F10** or **LB + RB**; press **F11** (or **Back/View**) to toggle Windowed Fullscreen.
+
+To uninstall, delete the `dll` folder, `mgq_pad.dll`, and `mgq_options.ini`. Your original `mon_que.exe`, `nscript.dat`, and `save/` folder are never modified.
+
+### Alternative: CLI In-Place Patcher (Python 3.10+)
 
 Expected unmodified RogueTranslations v1.1 SHA-256 hashes:
 - `mon_que.exe` (`1,098,104` bytes): `ea5fef0c7c31bc77c879ad3798a64d618dfcad324d8c7d1a38a00022e041c397`
 - `nscript.dat` (`11,255,467` bytes): `db7f0bcf782a66ee85e53b57ca5cb1d4c291b2b12e2cf75eba940464f0ffb806`
 
-### Apply Patch
 ```bash
 python3 apply_patch.py "/path/to/もんむす・くえすと！終章"
-```
-
-### Restore Original RogueTranslations v1.1 Files
-```bash
+# Restore original files:
 python3 apply_patch.py "/path/to/もんむす・くえすと！終章" --restore
 ```
 
-### Rebuild `mgq_pad.dll` from Source
+### Rebuild DLLs from Source
 Requires MinGW-w64 32-bit cross-compiler (`i686-w64-mingw32-gcc`):
 ```bash
 make clean && make

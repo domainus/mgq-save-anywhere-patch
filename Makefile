@@ -4,11 +4,16 @@ LDFLAGS := -shared -nostdlib -e _DllMain@12 -Wl,--kill-at -Wl,--no-insert-timest
 
 .PHONY: all clean
 
-all: dist/mgq_pad.dll
+all: dist/mgq_pad.dll dist/nsogg2.dll
 
 dist/mgq_pad.dll: src/mgq_pad.c
 	@mkdir -p dist
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+dist/nsogg2.dll: src/mgq_loader.c
+	@mkdir -p dist
+	$(CC) $(CFLAGS) $< -o $@ -shared -nostdlib -e _DllMain@12 -Wl,--kill-at -Wl,--no-insert-timestamp -s -lkernel32
+
 clean:
-	rm -f dist/mgq_pad.dll
+	@if [ -e dist/mgq_pad.dll ]; then rm -- dist/mgq_pad.dll; fi
+	@if [ -e dist/nsogg2.dll ]; then rm -- dist/nsogg2.dll; fi
