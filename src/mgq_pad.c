@@ -189,7 +189,26 @@ static int iabs32(int v) { return v < 0 ? -v : v; }
 #define WM_MGQ_REDRAW        (WM_APP + 45)
 #define WM_MGQ_APPLY_AUDIO   (WM_APP + 46)
 #define WM_MGQ_RAW_MOUSE     (WM_APP + 47)
+#define WM_MGQ_PAD_CAPTURED  (WM_APP + 48)
 #define MGQ_CAPTURE_TIMER_ID 0x4D47511u
+
+/* Unified XInput + Trigger button bitmask constants */
+#define MGQ_PAD_START        0x00000010u
+#define MGQ_PAD_BACK         0x00000020u
+#define MGQ_PAD_L3           0x00000040u
+#define MGQ_PAD_R3           0x00000080u
+#define MGQ_PAD_LB           0x00000100u
+#define MGQ_PAD_RB           0x00000200u
+#define MGQ_PAD_A            0x00001000u
+#define MGQ_PAD_B            0x00002000u
+#define MGQ_PAD_X            0x00004000u
+#define MGQ_PAD_Y            0x00008000u
+#define MGQ_PAD_LT           0x00010000u
+#define MGQ_PAD_RT           0x00020000u
+#define MGQ_PAD_BINDABLE_MASK ( \
+    MGQ_PAD_A | MGQ_PAD_B | MGQ_PAD_X | MGQ_PAD_Y | \
+    MGQ_PAD_LB | MGQ_PAD_RB | MGQ_PAD_LT | MGQ_PAD_RT | \
+    MGQ_PAD_START | MGQ_PAD_BACK | MGQ_PAD_L3 | MGQ_PAD_R3)
 
 /* Pad menu action codes for WM_MGQ_PAD_MENU */
 #define PM_UP      1
@@ -252,6 +271,82 @@ static const WORD DEFAULT_KEYS[ACT_COUNT] = {
     VK_F10      /* Options Menu */
 };
 
+/* Rebindable XInput controller actions */
+enum {
+    PACT_CONFIRM = 0,
+    PACT_CANCEL,
+    PACT_CONFIRM2,
+    PACT_BACKLOG,
+    PACT_HIDE_PGUP,
+    PACT_AUTO_PGDN,
+    PACT_SKIP,
+    PACT_MOD_PREC,
+    PACT_MENU,
+    PACT_FULLSCREEN,
+    PACT_COUNT
+};
+
+static const char *const PAD_ACT_NAMES[PACT_COUNT] = {
+    "Confirm / Advance",
+    "Cancel / Back",
+    "Secondary Confirm",
+    "Backlog",
+    "Hide Box / Page Up",
+    "Auto-Read / Page Down",
+    "Fast Skip (Hold)",
+    "Quick-Save Mod / Slow Stick",
+    "System Menu",
+    "Toggle Fullscreen"
+};
+
+static const char *const PAD_ACT_INI_KEYS[PACT_COUNT] = {
+    "CONFIRM", "CANCEL", "CONFIRM2", "BACKLOG", "HIDE_PGUP",
+    "AUTO_PGDN", "SKIP", "MOD_PREC", "MENU", "FULLSCREEN"
+};
+
+static const DWORD PAD_DEFAULT_XBOX[PACT_COUNT] = {
+    MGQ_PAD_A,     /* Confirm / Advance */
+    MGQ_PAD_B,     /* Cancel / Back */
+    MGQ_PAD_X,     /* Secondary Confirm */
+    MGQ_PAD_Y,     /* Backlog */
+    MGQ_PAD_LB,    /* Hide Box / Page Up */
+    MGQ_PAD_RB,    /* Auto-Read / Page Down */
+    MGQ_PAD_RT,    /* Fast Skip (Hold) */
+    MGQ_PAD_LT,    /* Quick-Save Mod / Slow Stick */
+    MGQ_PAD_START, /* System Menu */
+    MGQ_PAD_BACK   /* Toggle Fullscreen */
+};
+
+static const DWORD PAD_DEFAULT_NINTENDO[PACT_COUNT] = {
+    MGQ_PAD_B,     /* Confirm / Advance */
+    MGQ_PAD_A,     /* Cancel / Back */
+    MGQ_PAD_X,     /* Secondary Confirm */
+    MGQ_PAD_Y,     /* Backlog */
+    MGQ_PAD_LB,    /* Hide Box / Page Up */
+    MGQ_PAD_RB,    /* Auto-Read / Page Down */
+    MGQ_PAD_RT,    /* Fast Skip (Hold) */
+    MGQ_PAD_LT,    /* Quick-Save Mod / Slow Stick */
+    MGQ_PAD_START, /* System Menu */
+    MGQ_PAD_BACK   /* Toggle Fullscreen */
+};
+
+typedef struct { DWORD bit; const char *name; } PadBtnNameEntry;
+static const PadBtnNameEntry PAD_BTN_NAMES[] = {
+    { MGQ_PAD_A,     "A"     },
+    { MGQ_PAD_B,     "B"     },
+    { MGQ_PAD_X,     "X"     },
+    { MGQ_PAD_Y,     "Y"     },
+    { MGQ_PAD_LB,    "LB"    },
+    { MGQ_PAD_RB,    "RB"    },
+    { MGQ_PAD_LT,    "LT"    },
+    { MGQ_PAD_RT,    "RT"    },
+    { MGQ_PAD_START, "Start" },
+    { MGQ_PAD_BACK,  "Back"  },
+    { MGQ_PAD_L3,    "L3"    },
+    { MGQ_PAD_R3,    "R3"    }
+};
+#define NUM_PAD_BTN_NAMES ((int)(sizeof(PAD_BTN_NAMES) / sizeof(PAD_BTN_NAMES[0])))
+
 typedef struct {
     const char *label;
     int w, h;
@@ -280,7 +375,7 @@ static const char *const DISPLAY_MODES[] = {
 
 static const char *const ASPECT_MODES[] = { "Keep 4:3", "Stretch" };
 static const char *const SCALE_FILTERS[] = { "Smooth", "Sharp" };
-static const char *const PAD_LAYOUTS[] = { "Xbox (A=OK / B=Back)", "Nintendo (B=OK / A=Back)" };
+static const char *const PAD_PRESETS[] = { "Xbox (A=OK)", "Nintendo (B=OK)", "Custom" };
 static const char *const STICK_SPEEDS[] = { "Slow (0.6x)", "Normal (1.0x)", "Fast (1.5x)", "Very Fast (2.0x)" };
 static const float STICK_SPEED_MULT[] = { 0.6f, 1.0f, 1.5f, 2.0f };
 
@@ -301,9 +396,10 @@ typedef struct {
     int mute_all;         /* 0/1 */
     int mute_unfocused;   /* 0/1 */
     /* Controls */
-    WORD keys[ACT_COUNT];
+    WORD  keys[ACT_COUNT];
+    DWORD pad_btns[PACT_COUNT];
     /* Gameplay / Controller */
-    int pad_layout;       /* 0=Xbox, 1=Nintendo */
+    int pad_layout;       /* 0=Xbox, 1=Nintendo (legacy sync + preset) */
     int auto_hide_cursor; /* 0/1 */
     int stick_speed;      /* 0..3 */
     int qsave_chord;      /* 0/1 */
@@ -365,6 +461,43 @@ static WORD name_to_vk(const char *s) {
     return 0;
 }
 
+static BOOL is_bindable_pad_bit(DWORD bit) {
+    if (bit == 0 || (bit & (bit - 1u)) != 0) return FALSE;
+    return (bit & MGQ_PAD_BINDABLE_MASK) != 0;
+}
+
+static void pad_bit_to_name(DWORD bit, char *buf, int cap) {
+    for (int i = 0; i < NUM_PAD_BTN_NAMES; i++) {
+        if (PAD_BTN_NAMES[i].bit == bit) { str_copy(buf, cap, PAD_BTN_NAMES[i].name); return; }
+    }
+    str_copy(buf, cap, "None");
+}
+
+static DWORD name_to_pad_bit(const char *s) {
+    if (!s || !s[0]) return 0;
+    for (int i = 0; i < NUM_PAD_BTN_NAMES; i++) {
+        if (str_eq_ci(s, PAD_BTN_NAMES[i].name)) return PAD_BTN_NAMES[i].bit;
+    }
+    return 0;
+}
+
+static void options_apply_pad_preset(int preset) {
+    const DWORD *src = (preset == 1) ? PAD_DEFAULT_NINTENDO : PAD_DEFAULT_XBOX;
+    for (int i = 0; i < PACT_COUNT; i++) g_opt.pad_btns[i] = src[i];
+    g_opt.pad_layout = (preset == 1) ? 1 : 0;
+}
+
+static int current_pad_preset(void) {
+    BOOL xbox = TRUE, nint = TRUE;
+    for (int i = 0; i < PACT_COUNT; i++) {
+        if (g_opt.pad_btns[i] != PAD_DEFAULT_XBOX[i]) xbox = FALSE;
+        if (g_opt.pad_btns[i] != PAD_DEFAULT_NINTENDO[i]) nint = FALSE;
+    }
+    if (xbox) return 0;
+    if (nint) return 1;
+    return 2;
+}
+
 static void options_reset_controls(void) {
     for (int i = 0; i < ACT_COUNT; i++) g_opt.keys[i] = DEFAULT_KEYS[i];
 }
@@ -388,6 +521,7 @@ static void options_reset_defaults(void) {
     g_opt.stick_speed      = 1;
     g_opt.qsave_chord      = 1;
     options_reset_controls();
+    options_apply_pad_preset(0);
 }
 
 static void build_ini_path(void) {
@@ -404,7 +538,7 @@ static void build_ini_path(void) {
 
 static void options_save(void) {
     if (!g_ini_path[0]) build_ini_path();
-    static char out[4096];
+    static char out[6144];
     out[0] = 0;
     char nb[32];
 
@@ -427,7 +561,7 @@ static void options_save(void) {
     EMIT_INT("mute_unfocused",   g_opt.mute_unfocused);
 
     str_cat(out, sizeof(out), "\r\n[Gameplay]\r\n");
-    EMIT_INT("pad_layout",       g_opt.pad_layout);
+    EMIT_INT("pad_layout",       current_pad_preset() == 1 ? 1 : 0);
     EMIT_INT("auto_hide_cursor", g_opt.auto_hide_cursor);
     EMIT_INT("stick_speed",      g_opt.stick_speed);
     EMIT_INT("qsave_chord",      g_opt.qsave_chord);
@@ -438,6 +572,15 @@ static void options_save(void) {
         str_cat(out, sizeof(out), ACTION_INI_KEYS[i]);
         str_cat(out, sizeof(out), "=");
         vk_to_name(g_opt.keys[i], nb, sizeof(nb));
+        str_cat(out, sizeof(out), nb);
+        str_cat(out, sizeof(out), "\r\n");
+    }
+
+    str_cat(out, sizeof(out), "\r\n[Gamepad]\r\n");
+    for (int i = 0; i < PACT_COUNT; i++) {
+        str_cat(out, sizeof(out), PAD_ACT_INI_KEYS[i]);
+        str_cat(out, sizeof(out), "=");
+        pad_bit_to_name(g_opt.pad_btns[i], nb, sizeof(nb));
         str_cat(out, sizeof(out), nb);
         str_cat(out, sizeof(out), "\r\n");
     }
@@ -466,13 +609,14 @@ static void options_load(void) {
     if (!g_ini_path[0]) build_ini_path();
     HANDLE hf = CreateFileA(g_ini_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) return;
-    static char buf[4096];
+    static char buf[6144];
     DWORD rd = 0;
     BOOL ok = ReadFile(hf, buf, sizeof(buf) - 1, &rd, NULL);
     CloseHandle(hf);
     if (!ok || rd == 0) return;
     buf[rd] = 0;
 
+    BOOL has_gamepad = FALSE;
     char section[32];
     section[0] = 0;
     char *p = buf;
@@ -510,6 +654,17 @@ static void options_load(void) {
                     break;
                 }
             }
+        } else if (str_eq_ci(section, "Gamepad")) {
+            for (int i = 0; i < PACT_COUNT; i++) {
+                if (str_eq_ci(k, PAD_ACT_INI_KEYS[i])) {
+                    DWORD bit = name_to_pad_bit(v);
+                    if (is_bindable_pad_bit(bit)) {
+                        g_opt.pad_btns[i] = bit;
+                        has_gamepad = TRUE;
+                    }
+                    break;
+                }
+            }
         } else {
             int iv = str_to_int(v);
             if      (str_eq_ci(k, "display_mode"))     g_opt.display_mode     = clamp_i(iv, 0, NUM_DISPLAY_MODES - 1);
@@ -530,6 +685,9 @@ static void options_load(void) {
             else if (str_eq_ci(k, "stick_speed"))      g_opt.stick_speed      = clamp_i(iv, 0, 3);
             else if (str_eq_ci(k, "qsave_chord"))      g_opt.qsave_chord      = iv ? 1 : 0;
         }
+    }
+    if (!has_gamepad && g_opt.pad_layout == 1) {
+        options_apply_pad_preset(1);
     }
 }
 
@@ -964,9 +1122,11 @@ static int g_fps_value = 60;
 /* Options Overlay UI state (GUI thread only, read via atomics from pad thread) */
 static volatile LONG g_menu_open = 0;
 static volatile LONG g_capturing_key = 0;
-static int g_menu_tab = 0;     /* 0=Graphics, 1=Audio, 2=Controls, 3=Gameplay */
+static volatile LONG g_capturing_pad = 0;
+static int g_menu_tab = 0;     /* 0=Graphics, 1=Audio, 2=Keys, 3=Gamepad, 4=Gameplay */
 static int g_menu_row = 0;
 static int g_capture_act = 0;
+static int g_capture_pad_act = 0;
 static DWORD g_capture_deadline = 0;
 static int g_capture_last_secs = 0;
 static WORD g_suppress_repeat_vk = 0;
@@ -994,13 +1154,15 @@ static BOOL g_hover_cfg_btn = FALSE;
 #define OPT_TAB_Y2 80
 #define OPT_LIST_Y1 92
 #define OPT_ROW_H 30
+#define OPT_TAB_COUNT 5
 
 static int tab_row_count(int tab) {
     switch (tab) {
         case 0: return 8;              /* Graphics */
         case 1: return 5;              /* Audio */
-        case 2: return ACT_COUNT + 1;  /* 11 keys + Reset Controls */
-        case 3: return 5;              /* 4 Gameplay/Controller + Reset All */
+        case 2: return ACT_COUNT + 1;  /* 11 keys + Reset Keys */
+        case 3: return PACT_COUNT + 2; /* Preset + 10 pad buttons + Reset Gamepad */
+        case 4: return 4;              /* 3 Gameplay + Reset All */
         default: return 0;
     }
 }
@@ -1873,34 +2035,43 @@ static void get_row_info(int tab, int row, char *label, int lcap, char *val, int
             vk_to_name(g_opt.keys[row], val, vcap);
             str_copy(help, hcap, "Press Enter / Click to rebind this key. Gamepad stays active.");
         } else {
-            str_copy(label, lcap, "Reset Controls to Default");
+            str_copy(label, lcap, "Reset Keys to Default");
             str_copy(help, hcap, "Restore all keyboard bindings to their default keys.");
         }
     } else if (tab == 3) {
+        if (row == 0) {
+            str_copy(label, lcap, "Controller Preset");
+            str_copy(val, vcap, PAD_PRESETS[current_pad_preset()]);
+            str_copy(help, hcap, "Quickly switch between Xbox (A=OK) and Nintendo (B=OK) button layouts.");
+        } else if (row <= PACT_COUNT) {
+            int pact = row - 1;
+            str_copy(label, lcap, PAD_ACT_NAMES[pact]);
+            pad_bit_to_name(g_opt.pad_btns[pact], val, vcap);
+            str_copy(help, hcap, "Press Enter / Click / Confirm to rebind this button. LB+RB opens Options.");
+        } else {
+            str_copy(label, lcap, "Reset Gamepad to Default");
+            str_copy(help, hcap, "Restore all controller button bindings to the Xbox default layout.");
+        }
+    } else if (tab == 4) {
         switch (row) {
             case 0:
-                str_copy(label, lcap, "Controller Layout");
-                str_copy(val, vcap, PAD_LAYOUTS[g_opt.pad_layout ? 1 : 0]);
-                str_copy(help, hcap, "Swap A/B confirm and cancel mapping for Xbox or Nintendo controllers.");
-                break;
-            case 1:
                 str_copy(label, lcap, "Auto-Hide Mouse Cursor");
                 str_copy(val, vcap, g_opt.auto_hide_cursor ? "On" : "Off");
                 str_copy(help, hcap, "Hide the mouse pointer during gamepad navigation.");
                 break;
-            case 2:
+            case 1:
                 str_copy(label, lcap, "Right-Stick Cursor Speed");
                 str_copy(val, vcap, STICK_SPEEDS[clamp_i(g_opt.stick_speed, 0, 3)]);
                 str_copy(help, hcap, "Adjust Right-Stick analog mouse pointer speed.");
                 break;
-            case 3:
-                str_copy(label, lcap, "Quick-Save Chord (LT+A/B)");
+            case 2:
+                str_copy(label, lcap, "Quick-Save Chord (Mod+OK/Back)");
                 str_copy(val, vcap, g_opt.qsave_chord ? "On" : "Off");
-                str_copy(help, hcap, "Enable LT+A (Quick-Save) and LT+B/X (Quick-Load) during dialogue.");
+                str_copy(help, hcap, "Enable Mod+Confirm (Quick-Save) and Mod+Cancel/Confirm2 (Quick-Load).");
                 break;
-            case 4:
+            case 3:
                 str_copy(label, lcap, "Reset All Options to Default");
-                str_copy(help, hcap, "Restore Graphics, Audio, Controls, and Gameplay settings to defaults.");
+                str_copy(help, hcap, "Restore Graphics, Audio, Keys, Gamepad, and Gameplay settings to defaults.");
                 break;
         }
     }
@@ -1933,9 +2104,9 @@ static void render_options_overlay(HDC dc) {
     draw_box_border(dc, OPT_PX1 + 2, OPT_PY1 + 2, OPT_PX2 - 2, OPT_PY2 - 2, RGB(88, 76, 48));
 
     /* Category tabs */
-    static const char *const TABS[4] = { "Graphics", "Audio", "Controls", "Gameplay" };
-    int tab_w = (OPT_PX2 - OPT_PX1 - 24) / 4;
-    for (int t = 0; t < 4; t++) {
+    static const char *const TABS[OPT_TAB_COUNT] = { "Graphics", "Audio", "Keys", "Gamepad", "Gameplay" };
+    int tab_w = (OPT_PX2 - OPT_PX1 - 24) / OPT_TAB_COUNT;
+    for (int t = 0; t < OPT_TAB_COUNT; t++) {
         int tx1 = OPT_PX1 + 12 + t * tab_w;
         int tx2 = tx1 + tab_w - 6;
         BOOL active = (t == g_menu_tab);
@@ -1965,7 +2136,9 @@ static void render_options_overlay(HDC dc) {
             fill_solid_rect(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, RGB(22, 27, 46));
         }
 
-        BOOL is_action = (g_menu_tab == 2 && r == ACT_COUNT) || (g_menu_tab == 3 && r == 4);
+        BOOL is_action = (g_menu_tab == 2 && r == ACT_COUNT) ||
+                         (g_menu_tab == 3 && r == PACT_COUNT + 1) ||
+                         (g_menu_tab == 4 && r == 3);
         if (is_action) {
             draw_text_rect(dc, g_font_title, RGB(246, 206, 98), OPT_PX1 + 24, ry1, OPT_PX2 - 24, ry2, label, DT_CENTER);
             continue;
@@ -1993,6 +2166,10 @@ static void render_options_overlay(HDC dc) {
             char kb[80];
             kb[0] = 0; str_cat(kb, sizeof(kb), "[ "); str_cat(kb, sizeof(kb), val); str_cat(kb, sizeof(kb), " ]");
             draw_text_rect(dc, g_font_ui, RGB(250, 214, 110), OPT_PX1 + 356, ry1, OPT_PX2 - 24, ry2, kb, DT_RIGHT);
+        } else if (g_menu_tab == 3 && r >= 1 && r <= PACT_COUNT) {
+            char pb[80];
+            pb[0] = 0; str_cat(pb, sizeof(pb), "[ "); str_cat(pb, sizeof(pb), val); str_cat(pb, sizeof(pb), " ]");
+            draw_text_rect(dc, g_font_ui, RGB(126, 232, 255), OPT_PX1 + 356, ry1, OPT_PX2 - 24, ry2, pb, DT_RIGHT);
         } else {
             char disp[80];
             disp[0] = 0; str_cat(disp, sizeof(disp), "< "); str_cat(disp, sizeof(disp), val); str_cat(disp, sizeof(disp), " >");
@@ -2008,9 +2185,10 @@ static void render_options_overlay(HDC dc) {
     {
         char opt_key[16], footer[128];
         vk_to_name(g_opt.keys[ACT_OPTIONS], opt_key, sizeof(opt_key));
+        BOOL rebind_tab = (g_menu_tab == 2) || (g_menu_tab == 3 && g_menu_row >= 1 && g_menu_row <= PACT_COUNT);
         str_copy(footer, sizeof(footer),
-                 (g_menu_tab == 2) ? "Enter/Click: Rebind | Q/W or LB/RB: Tab | Esc/"
-                                   : "Left/Right: Adjust | Q/W or LB/RB: Tab | Esc/");
+                 rebind_tab ? "Enter/Click: Rebind | Q/W or LB/RB: Tab | Esc/"
+                            : "Left/Right: Adjust | Q/W or LB/RB: Tab | Esc/");
         str_cat(footer, sizeof(footer), opt_key);
         str_cat(footer, sizeof(footer), ": Save & Close");
         draw_text_rect(dc, g_font_small, RGB(148, 164, 198), OPT_PX1 + 22, fy1 + 22, OPT_PX2 - 110, OPT_PY2 - 14,
@@ -2023,22 +2201,31 @@ static void render_options_overlay(HDC dc) {
     draw_box_border(dc, cx1, cy1, cx2, cy2, RGB(212, 178, 96));
     draw_text_rect(dc, g_font_ui, RGB(255, 240, 220), cx1, cy1, cx2, cy2, "Close", DT_CENTER);
 
-    /* Key-capture modal overlay */
-    if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
-        int mx1 = 180, my1 = 225, mx2 = 620, my2 = 365;
+    /* Key-capture or Controller-capture modal overlay */
+    BOOL cap_key = (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0);
+    BOOL cap_pad = (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0);
+    if (cap_key || cap_pad) {
+        int mx1 = 165, my1 = 225, mx2 = 635, my2 = 365;
         fill_solid_rect(dc, mx1, my1, mx2, my2, RGB(14, 18, 34));
-        draw_box_border(dc, mx1, my1, mx2, my2, RGB(236, 200, 108));
+        draw_box_border(dc, mx1, my1, mx2, my2, cap_pad ? RGB(126, 220, 255) : RGB(236, 200, 108));
         draw_box_border(dc, mx1 + 2, my1 + 2, mx2 - 2, my2 - 2, RGB(104, 134, 196));
         char hdr[96], hint[64], sb[12];
-        str_copy(hdr, sizeof(hdr), "Rebind: ");
-        str_cat(hdr, sizeof(hdr), ACTION_NAMES[clamp_i(g_capture_act, 0, ACT_COUNT - 1)]);
-        draw_text_rect(dc, g_font_title, RGB(142, 224, 255), mx1 + 16, my1 + 18, mx2 - 16, my1 + 48, hdr, DT_CENTER);
-        draw_text_rect(dc, g_font_ui, RGB(255, 255, 255), mx1 + 16, my1 + 58, mx2 - 16, my1 + 88, "Press any new key...", DT_CENTER);
+        if (cap_pad) {
+            str_copy(hdr, sizeof(hdr), "Rebind Pad: ");
+            str_cat(hdr, sizeof(hdr), PAD_ACT_NAMES[clamp_i(g_capture_pad_act, 0, PACT_COUNT - 1)]);
+        } else {
+            str_copy(hdr, sizeof(hdr), "Rebind Key: ");
+            str_cat(hdr, sizeof(hdr), ACTION_NAMES[clamp_i(g_capture_act, 0, ACT_COUNT - 1)]);
+        }
+        draw_text_rect(dc, g_font_title, cap_pad ? RGB(130, 232, 255) : RGB(250, 214, 110),
+                       mx1 + 16, my1 + 18, mx2 - 16, my1 + 48, hdr, DT_CENTER);
+        draw_text_rect(dc, g_font_ui, RGB(255, 255, 255), mx1 + 16, my1 + 58, mx2 - 16, my1 + 88,
+                       cap_pad ? "Press any controller button..." : "Press any new key...", DT_CENTER);
         LONG rem = (LONG)(g_capture_deadline - GetTickCount());
         int secs = (rem > 0) ? (int)((rem + 999) / 1000) : 1;
         if (secs > 4) secs = 4;
         int_to_str(secs, sb, sizeof(sb));
-        str_copy(hint, sizeof(hint), (g_capture_act == ACT_CANCEL) ? "Wait " : "Press Esc or wait ");
+        str_copy(hint, sizeof(hint), (!cap_pad && g_capture_act == ACT_CANCEL) ? "Wait " : "Press Esc or wait ");
         str_cat(hint, sizeof(hint), sb);
         str_cat(hint, sizeof(hint), "s to cancel");
         draw_text_rect(dc, g_font_small, RGB(164, 178, 208), mx1 + 16, my1 + 98, mx2 - 16, my1 + 124, hint, DT_CENTER);
@@ -2240,6 +2427,20 @@ static void rebind_action_key(int act, WORD new_vk) {
     options_save();
 }
 
+static void rebind_pad_action(int pact, DWORD new_bit) {
+    if (pact < 0 || pact >= PACT_COUNT || !is_bindable_pad_bit(new_bit)) return;
+    DWORD old_bit = g_opt.pad_btns[pact];
+    for (int i = 0; i < PACT_COUNT; i++) {
+        if (i != pact && g_opt.pad_btns[i] == new_bit) {
+            g_opt.pad_btns[i] = old_bit;
+            break;
+        }
+    }
+    g_opt.pad_btns[pact] = new_bit;
+    g_opt.pad_layout = (current_pad_preset() == 1) ? 1 : 0;
+    options_save();
+}
+
 static void adjust_option(HWND hwnd, int delta) {
     BOOL display_dirty = FALSE;
     BOOL audio_dirty = FALSE;
@@ -2263,11 +2464,16 @@ static void adjust_option(HWND hwnd, int delta) {
             case 4: g_opt.mute_unfocused = g_opt.mute_unfocused ? 0 : 1; audio_dirty = TRUE; break;
         }
     } else if (g_menu_tab == 3) {
+        if (g_menu_row == 0) {
+            int cur = current_pad_preset();
+            int next_p = (cur == 0) ? 1 : 0;
+            options_apply_pad_preset(next_p);
+        }
+    } else if (g_menu_tab == 4) {
         switch (g_menu_row) {
-            case 0: g_opt.pad_layout       = g_opt.pad_layout ? 0 : 1; break;
-            case 1: g_opt.auto_hide_cursor = g_opt.auto_hide_cursor ? 0 : 1; break;
-            case 2: g_opt.stick_speed      = (g_opt.stick_speed + delta + 4) % 4; break;
-            case 3: g_opt.qsave_chord      = g_opt.qsave_chord ? 0 : 1; break;
+            case 0: g_opt.auto_hide_cursor = g_opt.auto_hide_cursor ? 0 : 1; break;
+            case 1: g_opt.stick_speed      = (g_opt.stick_speed + delta + 4) % 4; break;
+            case 2: g_opt.qsave_chord      = g_opt.qsave_chord ? 0 : 1; break;
         }
     }
     if (display_dirty) apply_display_mode(hwnd, TRUE);
@@ -2276,8 +2482,15 @@ static void adjust_option(HWND hwnd, int delta) {
     present_to_window(hwnd, NULL);
 }
 
-static void stop_key_capture(HWND hwnd) {
-    if (InterlockedExchange(&g_capturing_key, 0) != 0) {
+static BOOL is_capturing_any(void) {
+    return (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) ||
+           (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0);
+}
+
+static void stop_all_capture(HWND hwnd) {
+    LONG k = InterlockedExchange(&g_capturing_key, 0);
+    LONG p = InterlockedExchange(&g_capturing_pad, 0);
+    if (k != 0 || p != 0) {
         KillTimer(hwnd, MGQ_CAPTURE_TIMER_ID);
     }
 }
@@ -2288,6 +2501,7 @@ static void activate_option(HWND hwnd) {
             g_capture_act = g_menu_row;
             g_capture_deadline = GetTickCount() + 4000u;
             g_capture_last_secs = 4;
+            InterlockedExchange(&g_capturing_pad, 0);
             InterlockedExchange(&g_capturing_key, 1);
             SetTimer(hwnd, MGQ_CAPTURE_TIMER_ID, 200, NULL);
             present_to_window(hwnd, NULL);
@@ -2298,7 +2512,25 @@ static void activate_option(HWND hwnd) {
         }
         return;
     }
-    if (g_menu_tab == 3 && g_menu_row == 4) {
+    if (g_menu_tab == 3) {
+        if (g_menu_row == 0) {
+            adjust_option(hwnd, 1);
+        } else if (g_menu_row <= PACT_COUNT) {
+            g_capture_pad_act = g_menu_row - 1;
+            g_capture_deadline = GetTickCount() + 4000u;
+            g_capture_last_secs = 4;
+            InterlockedExchange(&g_capturing_key, 0);
+            InterlockedExchange(&g_capturing_pad, 1);
+            SetTimer(hwnd, MGQ_CAPTURE_TIMER_ID, 200, NULL);
+            present_to_window(hwnd, NULL);
+        } else {
+            options_apply_pad_preset(0);
+            options_save();
+            present_to_window(hwnd, NULL);
+        }
+        return;
+    }
+    if (g_menu_tab == 4 && g_menu_row == 3) {
         options_reset_defaults();
         apply_display_mode(hwnd, TRUE);
         audio_apply_live();
@@ -2317,7 +2549,7 @@ static void end_slider_drag(HWND hwnd) {
 }
 
 static void close_options_menu(HWND hwnd) {
-    stop_key_capture(hwnd);
+    stop_all_capture(hwnd);
     end_slider_drag(hwnd);
     InterlockedExchange(&g_menu_open, 0);
     options_save();
@@ -2326,7 +2558,7 @@ static void close_options_menu(HWND hwnd) {
 }
 
 static void open_options_menu(HWND hwnd) {
-    stop_key_capture(hwnd);
+    stop_all_capture(hwnd);
     end_slider_drag(hwnd);
     POINT sp;
     PFN_GetCursorPos pGetCP = g_orig_getcursorpos ? g_orig_getcursorpos : GetCursorPos;
@@ -2338,9 +2570,9 @@ static void open_options_menu(HWND hwnd) {
 }
 
 static void handle_menu_nav(HWND hwnd, int action) {
-    if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
+    if (is_capturing_any()) {
         if (action == PM_CANCEL) {
-            stop_key_capture(hwnd);
+            stop_all_capture(hwnd);
             present_to_window(hwnd, NULL);
         }
         return;
@@ -2368,12 +2600,12 @@ static void handle_menu_nav(HWND hwnd, int action) {
             close_options_menu(hwnd);
             break;
         case PM_PREVTAB:
-            g_menu_tab = (g_menu_tab + 3) % 4;
+            g_menu_tab = (g_menu_tab + OPT_TAB_COUNT - 1) % OPT_TAB_COUNT;
             g_menu_row = 0;
             present_to_window(hwnd, NULL);
             break;
         case PM_NEXTTAB:
-            g_menu_tab = (g_menu_tab + 1) % 4;
+            g_menu_tab = (g_menu_tab + 1) % OPT_TAB_COUNT;
             g_menu_row = 0;
             present_to_window(hwnd, NULL);
             break;
@@ -2466,10 +2698,10 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_TIMER && wp == MGQ_CAPTURE_TIMER_ID) {
-        if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
+        if (is_capturing_any()) {
             LONG rem = (LONG)(g_capture_deadline - GetTickCount());
             if (rem <= 0) {
-                stop_key_capture(hwnd);
+                stop_all_capture(hwnd);
                 present_to_window(hwnd, NULL);
             } else {
                 int secs = (int)((rem + 999) / 1000);
@@ -2481,6 +2713,17 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         } else {
             KillTimer(hwnd, MGQ_CAPTURE_TIMER_ID);
+        }
+        return 0;
+    }
+    if (msg == WM_MGQ_PAD_CAPTURED) {
+        if (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0) {
+            DWORD bit = (DWORD)wp;
+            if (is_bindable_pad_bit(bit)) {
+                rebind_pad_action(g_capture_pad_act, bit);
+            }
+            stop_all_capture(hwnd);
+            present_to_window(hwnd, NULL);
         }
         return 0;
     }
@@ -2504,8 +2747,8 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
     }
     if (msg == WM_KILLFOCUS) {
-        BOOL was_cap = (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0);
-        stop_key_capture(hwnd);
+        BOOL was_cap = is_capturing_any();
+        stop_all_capture(hwnd);
         end_slider_drag(hwnd);
         g_eat_lbuttonup = FALSE;
         g_eat_rbuttonup = FALSE;
@@ -2606,7 +2849,7 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 end_slider_drag(hwnd);
                 g_eat_rbuttonup = TRUE;
                 handle_menu_nav(hwnd, PM_CANCEL);
-            } else if (msg == WM_MOUSEMOVE && InterlockedCompareExchange(&g_capturing_key, 0, 0) == 0) {
+            } else if (msg == WM_MOUSEMOVE && !is_capturing_any()) {
                 if (g_dragging_slider && (wp & MK_LBUTTON)) {
                     apply_slider_at_x(hwnd, gx);
                     return 0;
@@ -2626,11 +2869,11 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 }
             } else if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) &&
-                       InterlockedCompareExchange(&g_capturing_key, 0, 0) == 0) {
+                       !is_capturing_any()) {
                 /* Tab clicks */
-                int tab_w = (OPT_PX2 - OPT_PX1 - 24) / 4;
+                int tab_w = (OPT_PX2 - OPT_PX1 - 24) / OPT_TAB_COUNT;
                 if (gy >= OPT_TAB_Y1 && gy <= OPT_TAB_Y2) {
-                    for (int t = 0; t < 4; t++) {
+                    for (int t = 0; t < OPT_TAB_COUNT; t++) {
                         int tx1 = OPT_PX1 + 12 + t * tab_w;
                         int tx2 = tx1 + tab_w - 6;
                         if (gx >= tx1 && gx <= tx2) {
@@ -2704,18 +2947,26 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (first_press) g_suppress_repeat_vk = 0;
         }
         if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
+            if (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0) {
+                if (first_press && vk == VK_ESCAPE) {
+                    g_suppress_repeat_vk = vk;
+                    stop_all_capture(hwnd);
+                    present_to_window(hwnd, NULL);
+                }
+                return 0;
+            }
             if (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0) {
                 if (!first_press) return 0;
                 if (vk == VK_ESCAPE && g_capture_act != ACT_CANCEL) {
                     g_suppress_repeat_vk = vk;
-                    stop_key_capture(hwnd);
+                    stop_all_capture(hwnd);
                     present_to_window(hwnd, NULL);
                     return 0;
                 }
                 if (is_bindable_vk(vk)) {
                     g_suppress_repeat_vk = vk;
                     rebind_action_key(g_capture_act, vk);
-                    stop_key_capture(hwnd);
+                    stop_all_capture(hwnd);
                     present_to_window(hwnd, NULL);
                 }
                 return 0;
@@ -3115,12 +3366,26 @@ static BOOL poll_repeat(RepeatState *rs, BOOL pressed, DWORD now, DWORD delay_ms
     return FALSE;
 }
 
+static BOOL pad_action_edge(DWORD bit, DWORD newly_all, BOOL lb_fire, BOOL rb_fire) {
+    if (bit == MGQ_PAD_LB) return lb_fire;
+    if (bit == MGQ_PAD_RB) return rb_fire;
+    return (newly_all & bit) != 0;
+}
+
+static BOOL pad_action_held(DWORD bit, DWORD all_btns, BOOL lb_pending, BOOL rb_pending) {
+    if (bit == MGQ_PAD_LB) return !lb_pending && (all_btns & MGQ_PAD_LB) != 0;
+    if (bit == MGQ_PAD_RB) return !rb_pending && (all_btns & MGQ_PAD_RB) != 0;
+    return (all_btns & bit) != 0;
+}
+
 static DWORD WINAPI pad_thread_proc(LPVOID param) {
     (void)param;
     PFN_XInputGetState pGetState = load_xinput();
     DWORD my_pid = GetCurrentProcessId();
     int active_slot = -1;
     WORD prev_btns = 0;
+    DWORD prev_all = 0;
+    DWORD prev_raw_all = 0;
     WORD suppress_btns = 0;
     BYTE suppress_ls = 0;
     BOOL suppress_lt = FALSE;
@@ -3133,6 +3398,9 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
     BOOL rb_pending = FALSE;
     DWORD lb_down_tick = 0;
     DWORD rb_down_tick = 0;
+    BOOL pad_cap_active = FALSE;
+    BOOL pad_cap_wait_rel = FALSE;
+    BOOL pad_cap_sent = FALSE;
 
     DWORD last_sig = 0;
     BOOL last_was_saveload = FALSE;
@@ -3181,9 +3449,11 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         if (!connected) {
             if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
             set_cursor_hidden(g_main_hwnd, FALSE);
-            prev_btns = 0; suppress_btns = 0; suppress_ls = 0;
+            prev_btns = 0; prev_all = 0; prev_raw_all = 0;
+            suppress_btns = 0; suppress_ls = 0;
             suppress_lt = FALSE; suppress_rt = FALSE;
             lb_pending = FALSE; rb_pending = FALSE;
+            pad_cap_active = FALSE; pad_cap_wait_rel = FALSE; pad_cap_sent = FALSE;
             was_focused = FALSE; was_in_dialog = FALSE; was_in_textwait = FALSE;
             Sleep(120);
             continue;
@@ -3192,6 +3462,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         WORD raw_btns = st.Gamepad.wButtons;
         BOOL raw_lt = (st.Gamepad.bLeftTrigger > XINPUT_TRIGGER_THRESHOLD);
         BOOL raw_rt = (st.Gamepad.bRightTrigger > XINPUT_TRIGGER_THRESHOLD);
+        DWORD raw_all = (DWORD)raw_btns | (raw_lt ? MGQ_PAD_LT : 0u) | (raw_rt ? MGQ_PAD_RT : 0u);
         BYTE raw_ls = 0;
         {
             int lx = (int)st.Gamepad.sThumbLX;
@@ -3206,8 +3477,11 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
             set_cursor_hidden(g_main_hwnd, FALSE);
             lb_pending = FALSE; rb_pending = FALSE;
+            pad_cap_active = FALSE; pad_cap_wait_rel = FALSE; pad_cap_sent = FALSE;
             was_focused = FALSE;
             prev_btns = raw_btns;
+            prev_all = raw_all;
+            prev_raw_all = raw_all;
             Sleep(50);
             continue;
         }
@@ -3219,10 +3493,13 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             suppress_btns = raw_btns; suppress_ls = raw_ls;
             suppress_lt = raw_lt; suppress_rt = raw_rt;
             lb_pending = FALSE; rb_pending = FALSE;
+            pad_cap_active = FALSE; pad_cap_wait_rel = FALSE; pad_cap_sent = FALSE;
             rs_up.held = rs_dn.held = rs_lt.held = rs_rt.held = FALSE;
             rs_pgup.held = rs_pgdn.held = FALSE;
             was_focused = TRUE; was_in_dialog = in_dialog;
             prev_btns = raw_btns;
+            prev_all = 0;
+            prev_raw_all = raw_all;
             Sleep(16);
             continue;
         }
@@ -3237,17 +3514,64 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         WORD newly_pressed = (WORD)(btns & ~prev_btns);
         BOOL lt_held = raw_lt && !suppress_lt;
         BOOL rt_now = raw_rt && !suppress_rt;
+        DWORD all_btns = (DWORD)btns | (lt_held ? MGQ_PAD_LT : 0u) | (rt_now ? MGQ_PAD_RT : 0u);
+        DWORD newly_all = all_btns & ~prev_all;
 
-        /* Apply Xbox vs Nintendo A/B confirm/cancel layout */
-        WORD btn_confirm = g_opt.pad_layout ? XINPUT_GAMEPAD_B : XINPUT_GAMEPAD_A;
-        WORD btn_cancel  = g_opt.pad_layout ? XINPUT_GAMEPAD_A : XINPUT_GAMEPAD_B;
+        /* Live controller button capture for the Gamepad rebinding tab */
+        if (!in_dialog && InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0) {
+            if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
+            lb_pending = FALSE; rb_pending = FALSE;
+            if (!pad_cap_active) {
+                pad_cap_active = TRUE;
+                pad_cap_sent = FALSE;
+                pad_cap_wait_rel = ((raw_all & MGQ_PAD_BINDABLE_MASK) != 0);
+            } else if (pad_cap_wait_rel) {
+                if ((raw_all & MGQ_PAD_BINDABLE_MASK) == 0) pad_cap_wait_rel = FALSE;
+            }
+            if (!pad_cap_wait_rel && !pad_cap_sent) {
+                DWORD edge = (raw_all & ~prev_raw_all) & MGQ_PAD_BINDABLE_MASK;
+                if (edge != 0) {
+                    DWORD picked = 0;
+                    for (int i = 0; i < NUM_PAD_BTN_NAMES; i++) {
+                        if (edge & PAD_BTN_NAMES[i].bit) { picked = PAD_BTN_NAMES[i].bit; break; }
+                    }
+                    if (picked) {
+                        if (picked & 0xFFFFu) suppress_btns |= (WORD)picked;
+                        if (picked == MGQ_PAD_LT) suppress_lt = TRUE;
+                        if (picked == MGQ_PAD_RT) suppress_rt = TRUE;
+                        pad_cap_sent = TRUE;
+                        PostMessageA(g_main_hwnd, WM_MGQ_PAD_CAPTURED, (WPARAM)picked, 0);
+                    }
+                }
+            }
+            prev_raw_all = raw_all;
+            prev_all = all_btns;
+            prev_btns = btns;
+            Sleep(16);
+            continue;
+        }
+        pad_cap_active = FALSE;
+        pad_cap_wait_rel = FALSE;
+        pad_cap_sent = FALSE;
+
+        /* Snapshot current rebindable controller button assignments for this tick */
+        DWORD p_confirm    = g_opt.pad_btns[PACT_CONFIRM];
+        DWORD p_cancel     = g_opt.pad_btns[PACT_CANCEL];
+        DWORD p_confirm2   = g_opt.pad_btns[PACT_CONFIRM2];
+        DWORD p_backlog    = g_opt.pad_btns[PACT_BACKLOG];
+        DWORD p_hide_pgup  = g_opt.pad_btns[PACT_HIDE_PGUP];
+        DWORD p_auto_pgdn  = g_opt.pad_btns[PACT_AUTO_PGDN];
+        DWORD p_skip       = g_opt.pad_btns[PACT_SKIP];
+        DWORD p_mod_prec   = g_opt.pad_btns[PACT_MOD_PREC];
+        DWORD p_menu       = g_opt.pad_btns[PACT_MENU];
+        DWORD p_fullscreen = g_opt.pad_btns[PACT_FULLSCREEN];
 
         BOOL dir_up = poll_repeat(&rs_up, ((btns & XINPUT_GAMEPAD_DPAD_UP) != 0)    || ((ls_dirs & 0x01) != 0), now, 240, 90);
         BOOL dir_dn = poll_repeat(&rs_dn, ((btns & XINPUT_GAMEPAD_DPAD_DOWN) != 0)  || ((ls_dirs & 0x02) != 0), now, 240, 90);
         BOOL dir_lt = poll_repeat(&rs_lt, ((btns & XINPUT_GAMEPAD_DPAD_LEFT) != 0)  || ((ls_dirs & 0x04) != 0), now, 240, 90);
         BOOL dir_rt = poll_repeat(&rs_rt, ((btns & XINPUT_GAMEPAD_DPAD_RIGHT) != 0) || ((ls_dirs & 0x08) != 0), now, 240, 90);
 
-        /* LB + RB chord toggles in-game Options Overlay anytime on main window;
+        /* Hardware LB + RB chord always toggles in-game Options Overlay anytime on main window;
          * give single LB/RB a 64ms chord grace window so hitting LB+RB doesn't misfire LB/RB first. */
         BOOL lb_fire = FALSE, rb_fire = FALSE;
         if (!in_dialog) {
@@ -3258,6 +3582,8 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 rs_pgup.held = rs_pgdn.held = FALSE;
                 suppress_btns |= (XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER);
                 PostMessageA(g_main_hwnd, WM_MGQ_TOGGLE_MENU, 0, 0);
+                prev_raw_all = raw_all;
+                prev_all = all_btns;
                 prev_btns = btns;
                 Sleep(16);
                 continue;
@@ -3274,6 +3600,19 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             }
         }
 
+        BOOL act_confirm    = pad_action_edge(p_confirm,    newly_all, lb_fire, rb_fire);
+        BOOL act_cancel     = pad_action_edge(p_cancel,     newly_all, lb_fire, rb_fire);
+        BOOL act_confirm2   = pad_action_edge(p_confirm2,   newly_all, lb_fire, rb_fire);
+        BOOL act_backlog    = pad_action_edge(p_backlog,    newly_all, lb_fire, rb_fire);
+        BOOL act_hide_pgup  = pad_action_edge(p_hide_pgup,  newly_all, lb_fire, rb_fire);
+        BOOL act_auto_pgdn  = pad_action_edge(p_auto_pgdn,  newly_all, lb_fire, rb_fire);
+        BOOL act_menu       = pad_action_edge(p_menu,       newly_all, lb_fire, rb_fire);
+        BOOL act_fullscreen = pad_action_edge(p_fullscreen, newly_all, lb_fire, rb_fire);
+        BOOL hide_pgup_held = pad_action_held(p_hide_pgup,  all_btns,  lb_pending, rb_pending);
+        BOOL auto_pgdn_held = pad_action_held(p_auto_pgdn,  all_btns,  lb_pending, rb_pending);
+        BOOL mod_held       = pad_action_held(p_mod_prec,   all_btns,  lb_pending, rb_pending);
+        BOOL skip_now       = pad_action_held(p_skip,       all_btns,  lb_pending, rb_pending);
+
         /* When Options Overlay is open, route gamepad cleanly to overlay */
         if (!in_dialog && InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
             if (skip_held_vk) { send_key(skip_held_vk, FALSE); skip_held_vk = 0; }
@@ -3281,10 +3620,12 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             if (dir_dn) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_DOWN, 0);
             if (dir_lt) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_LEFT, 0);
             if (dir_rt) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_RIGHT, 0);
-            if (newly_pressed & btn_confirm) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_OK, 0);
-            if (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_START)) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_CANCEL, 0);
+            if (act_confirm) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_OK, 0);
+            if (act_cancel || act_menu) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_CANCEL, 0);
             if (lb_fire) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_PREVTAB, 0);
             if (rb_fire) PostMessageA(g_main_hwnd, WM_MGQ_PAD_MENU, PM_NEXTTAB, 0);
+            prev_raw_all = raw_all;
+            prev_all = all_btns;
             prev_btns = btns;
             Sleep(16);
             continue;
@@ -3298,15 +3639,17 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
 
             HWND hNo = GetDlgItem(fg, IDNO);
             HWND hInputOk = GetDlgItem(fg, 1000);
-            if (newly_pressed & (btn_confirm | XINPUT_GAMEPAD_X)) {
+            if (act_confirm || act_confirm2) {
                 if (hInputOk) PostMessageA(fg, WM_COMMAND, MAKEWPARAM(1000, BN_CLICKED), (LPARAM)hInputOk);
                 else tap_key(VK_RETURN);
             }
-            if (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_START)) {
+            if (act_cancel || act_menu) {
                 if (hNo) PostMessageA(fg, WM_COMMAND, MAKEWPARAM(IDNO, BN_CLICKED), (LPARAM)hNo);
                 else if (hInputOk) PostMessageA(fg, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
                 else tap_key(VK_ESCAPE);
             }
+            prev_raw_all = raw_all;
+            prev_all = all_btns;
             prev_btns = btns;
             Sleep(16);
             continue;
@@ -3318,6 +3661,8 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         int nav_count = collect_buttons(nav, MAX_NAV_BTNS, &sig, &is_saveload);
         if (nav_count < 0) {
             stable_ticks = 0;
+            prev_raw_all = raw_all;
+            prev_all = all_btns;
             prev_btns = btns;
             Sleep(16);
             continue;
@@ -3372,7 +3717,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 int pox = 0, poy = 0, pow = GAME_W, poh = GAME_H;
                 BOOL has_pr = get_present_rect(g_main_hwnd, &pox, &poy, &pow, &poh, NULL, NULL);
                 float scale = (has_pr && pow > GAME_W) ? ((float)pow / (float)GAME_W) : 1.0f;
-                float speed = (lt_held ? 4.5f : 13.0f) * mult * scale;
+                float speed = (mod_held ? 4.5f : 13.0f) * mult * scale;
                 float curve = norm * norm * speed;
                 accum_x += (rx / mag) * curve;
                 accum_y -= (ry / mag) * curve;
@@ -3404,20 +3749,20 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
         }
 
         if (in_textwait) {
-            if (g_opt.qsave_chord && lt_held && (newly_pressed & btn_confirm)) {
+            if (g_opt.qsave_chord && mod_held && act_confirm) {
                 dialogue_mini_active = FALSE; using_free_cursor = FALSE;
                 int s_idx = find_btn_by_id(nav, nav_count, 3);
                 if (s_idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[s_idx].cx, nav[s_idx].cy);
                 else tap_key(g_opt.keys[ACT_CANCEL]);
-                prev_btns = btns; Sleep(16); continue;
+                prev_raw_all = raw_all; prev_all = all_btns; prev_btns = btns; Sleep(16); continue;
             }
-            if (g_opt.qsave_chord && lt_held && (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_X))) {
+            if (g_opt.qsave_chord && mod_held && (act_cancel || act_confirm2)) {
                 int s_idx = find_btn_by_id(nav, nav_count, 3);
                 int l_idx = find_btn_by_id(nav, nav_count, 4);
                 if (s_idx >= 0 && l_idx >= 0) {
                     dialogue_mini_active = FALSE; using_free_cursor = FALSE;
                     click_game_xy(g_main_hwnd, my_pid, nav[l_idx].cx, nav[l_idx].cy);
-                    prev_btns = btns; Sleep(16); continue;
+                    prev_raw_all = raw_all; prev_all = all_btns; prev_btns = btns; Sleep(16); continue;
                 }
             }
             if (dir_lt || dir_rt) {
@@ -3444,7 +3789,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 dialogue_mini_active = FALSE; using_free_cursor = FALSE;
                 advance_dialogue(g_main_hwnd, my_pid);
             }
-            if (newly_pressed & btn_confirm) {
+            if (act_confirm) {
                 if (using_free_cursor && cursor_targets_game(g_main_hwnd, my_pid)) {
                     send_mouse_btn(MOUSEEVENTF_LEFTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_LEFTUP);
                 } else if (dialogue_mini_active) {
@@ -3456,26 +3801,26 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     advance_dialogue(g_main_hwnd, my_pid);
                 }
             }
-            if (newly_pressed & XINPUT_GAMEPAD_X) {
+            if (act_confirm2) {
                 dialogue_mini_active = FALSE; using_free_cursor = FALSE;
                 advance_dialogue(g_main_hwnd, my_pid);
             }
-            if (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_START)) {
+            if (act_cancel || act_menu) {
                 dialogue_mini_active = FALSE;
                 set_cursor_hidden(g_main_hwnd, TRUE);
                 tap_key(g_opt.keys[ACT_CANCEL]);
             }
-            if (newly_pressed & XINPUT_GAMEPAD_Y) {
+            if (act_backlog) {
                 dialogue_mini_active = FALSE;
                 set_cursor_hidden(g_main_hwnd, TRUE);
                 send_mouse_wheel(WHEEL_DELTA);
             }
-            if (lb_fire) {
+            if (act_hide_pgup) {
                 int w_idx = find_btn_by_id(nav, nav_count, 2);
                 if (w_idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[w_idx].cx, nav[w_idx].cy);
                 else tap_key(g_opt.keys[ACT_BACKLOG_UP]);
             }
-            if (rb_fire) {
+            if (act_auto_pgdn) {
                 int a_idx = find_btn_by_id(nav, nav_count, 6);
                 if (a_idx >= 0) click_game_xy(g_main_hwnd, my_pid, nav[a_idx].cx, nav[a_idx].cy);
                 else tap_key(g_opt.keys[ACT_SCROLL_DN]);
@@ -3500,7 +3845,7 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     move_cursor_game_xy(g_main_hwnd, nav[nxt].cx, nav[nxt].cy, TRUE);
                 }
             }
-            if ((newly_pressed & btn_confirm) && stable_ticks >= 2) {
+            if (act_confirm && stable_ticks >= 2) {
                 if (using_free_cursor) {
                     if (cursor_targets_game(g_main_hwnd, my_pid)) {
                         send_mouse_btn(MOUSEEVENTF_LEFTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_LEFTUP);
@@ -3514,8 +3859,8 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     }
                 }
             }
-            if (newly_pressed & XINPUT_GAMEPAD_X) tap_key(g_opt.keys[ACT_ADVANCE]);
-            if (newly_pressed & btn_cancel) {
+            if (act_confirm2) tap_key(g_opt.keys[ACT_ADVANCE]);
+            if (act_cancel) {
                 set_cursor_hidden(g_main_hwnd, TRUE);
                 if (cursor_targets_game(g_main_hwnd, my_pid)) {
                     send_mouse_btn(MOUSEEVENTF_RIGHTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_RIGHTUP);
@@ -3523,24 +3868,24 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     tap_key(g_opt.keys[ACT_CANCEL]);
                 }
             }
-            if (newly_pressed & XINPUT_GAMEPAD_START) {
+            if (act_menu) {
                 set_cursor_hidden(g_main_hwnd, TRUE);
                 tap_key(g_opt.keys[ACT_CANCEL]);
             }
-            if (newly_pressed & XINPUT_GAMEPAD_Y) send_mouse_wheel(WHEEL_DELTA);
-            if (poll_repeat(&rs_pgup, !lb_pending && (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90) || lb_fire) tap_key(g_opt.keys[ACT_BACKLOG_UP]);
-            if (poll_repeat(&rs_pgdn, !rb_pending && (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90) || rb_fire) tap_key(g_opt.keys[ACT_SCROLL_DN]);
+            if (act_backlog) send_mouse_wheel(WHEEL_DELTA);
+            if (poll_repeat(&rs_pgup, hide_pgup_held, now, 260, 90) || act_hide_pgup) tap_key(g_opt.keys[ACT_BACKLOG_UP]);
+            if (poll_repeat(&rs_pgdn, auto_pgdn_held, now, 260, 90) || act_auto_pgdn) tap_key(g_opt.keys[ACT_SCROLL_DN]);
         } else {
             if (dir_up) send_mouse_wheel(WHEEL_DELTA);
             if (dir_dn) send_mouse_wheel(-WHEEL_DELTA);
-            if (newly_pressed & (btn_confirm | XINPUT_GAMEPAD_X)) {
+            if (act_confirm || act_confirm2) {
                 if (using_free_cursor && cursor_targets_game(g_main_hwnd, my_pid)) {
                     send_mouse_btn(MOUSEEVENTF_LEFTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_LEFTUP);
                 } else {
                     advance_dialogue(g_main_hwnd, my_pid);
                 }
             }
-            if (newly_pressed & (btn_cancel | XINPUT_GAMEPAD_START)) {
+            if (act_cancel || act_menu) {
                 set_cursor_hidden(g_main_hwnd, TRUE);
                 if (cursor_targets_game(g_main_hwnd, my_pid)) {
                     send_mouse_btn(MOUSEEVENTF_RIGHTDOWN); Sleep(28); send_mouse_btn(MOUSEEVENTF_RIGHTUP);
@@ -3548,13 +3893,13 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                     tap_key(g_opt.keys[ACT_CANCEL]);
                 }
             }
-            if (poll_repeat(&rs_pgup, !lb_pending && (btns & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0, now, 260, 90) || lb_fire) tap_key(g_opt.keys[ACT_BACKLOG_UP]);
-            if (poll_repeat(&rs_pgdn, !rb_pending && (btns & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0, now, 260, 90) || rb_fire) tap_key(g_opt.keys[ACT_SCROLL_DN]);
+            if (poll_repeat(&rs_pgup, hide_pgup_held, now, 260, 90) || act_hide_pgup) tap_key(g_opt.keys[ACT_BACKLOG_UP]);
+            if (poll_repeat(&rs_pgdn, auto_pgdn_held, now, 260, 90) || act_auto_pgdn) tap_key(g_opt.keys[ACT_SCROLL_DN]);
         }
 
-        /* Global controls: RT -> Hold Fast Skip; Back/View -> Toggle Windowed Fullscreen */
+        /* Global controls: Fast Skip (default RT); Fullscreen Toggle (default Back) */
         WORD skip_vk = g_opt.keys[ACT_SKIP];
-        if (rt_now) {
+        if (skip_now) {
             if (!skip_held_vk) {
                 send_key(skip_vk, TRUE);
                 skip_held_vk = skip_vk;
@@ -3568,10 +3913,12 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
             skip_held_vk = 0;
         }
 
-        if (newly_pressed & XINPUT_GAMEPAD_BACK) {
+        if (act_fullscreen) {
             PostMessageA(g_main_hwnd, WM_MGQ_TOGGLE_FS, 0, 0);
         }
 
+        prev_raw_all = raw_all;
+        prev_all = all_btns;
         prev_btns = btns;
         Sleep(16);
     }
