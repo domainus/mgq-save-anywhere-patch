@@ -388,6 +388,7 @@ typedef struct {
     int resizable_window; /* 0/1 */
     int always_on_top;    /* 0/1 */
     int brightness;       /* -40..+40 step 10 */
+    int oled_mode;        /* 0/1: true #000000 pure-black UI & near-black crush for OLED displays */
     int show_fps;         /* 0/1 */
     /* Audio */
     int master_vol;       /* 0..100 step 5 */
@@ -510,6 +511,7 @@ static void options_reset_defaults(void) {
     g_opt.resizable_window = 1;
     g_opt.always_on_top    = 0;
     g_opt.brightness       = 0;
+    g_opt.oled_mode        = 0;
     g_opt.show_fps         = 0;
     g_opt.master_vol       = 100;
     g_opt.bgm_vol          = 100;
@@ -551,6 +553,7 @@ static void options_save(void) {
     EMIT_INT("resizable_window", g_opt.resizable_window);
     EMIT_INT("always_on_top",    g_opt.always_on_top);
     EMIT_INT("brightness",       g_opt.brightness);
+    EMIT_INT("oled_mode",        g_opt.oled_mode);
     EMIT_INT("show_fps",         g_opt.show_fps);
 
     str_cat(out, sizeof(out), "\r\n[Audio]\r\n");
@@ -694,6 +697,7 @@ static void options_load(void) {
             else if (str_eq_ci(k, "resizable_window")) g_opt.resizable_window = iv ? 1 : 0;
             else if (str_eq_ci(k, "always_on_top"))    g_opt.always_on_top    = iv ? 1 : 0;
             else if (str_eq_ci(k, "brightness"))       g_opt.brightness       = clamp_i((iv / 10) * 10, -40, 40);
+            else if (str_eq_ci(k, "oled_mode"))        g_opt.oled_mode        = iv ? 1 : 0;
             else if (str_eq_ci(k, "show_fps"))         g_opt.show_fps         = iv ? 1 : 0;
             else if (str_eq_ci(k, "master_vol"))       g_opt.master_vol       = clamp_i((iv / 5) * 5, 0, 100);
             else if (str_eq_ci(k, "bgm_vol"))          g_opt.bgm_vol          = clamp_i((iv / 5) * 5, 0, 100);
@@ -1188,7 +1192,7 @@ static BOOL g_hover_cfg_btn = FALSE;
 
 static int tab_row_count(int tab) {
     switch (tab) {
-        case 0: return 8;              /* Graphics */
+        case 0: return 9;              /* Graphics */
         case 1: return 5;              /* Audio */
         case 2: return ACT_COUNT + 1;  /* 11 keys + Reset Keys */
         case 3: return PACT_COUNT + 2; /* Preset + 10 pad buttons + Reset Gamepad */
@@ -2028,6 +2032,11 @@ static void get_row_info(int tab, int row, char *label, int lcap, char *val, int
                 str_copy(help, hcap, "Adjust overall screen brightness (-40% to +40%).");
                 break;
             case 7:
+                str_copy(label, lcap, "OLED Mode");
+                str_copy(val, vcap, g_opt.oled_mode ? "On" : "Off");
+                str_copy(help, hcap, "True #000000 pure-black UI & deep blacks for OLED displays.");
+                break;
+            case 8:
                 str_copy(label, lcap, "FPS Counter");
                 str_copy(val, vcap, g_opt.show_fps ? "On" : "Off");
                 str_copy(help, hcap, "Show a live frame-rate badge in the top-right corner.");
@@ -2134,7 +2143,10 @@ static void render_options_overlay(HDC dc) {
     }
 
     /* Main panel background + gold double border */
-    fill_solid_rect(dc, OPT_PX1, OPT_PY1, OPT_PX2, OPT_PY2, RGB(18, 22, 38));
+    COLORREF panel_bg  = g_opt.oled_mode ? RGB(0, 0, 0) : RGB(18, 22, 38);
+    COLORREF alt_bg    = g_opt.oled_mode ? RGB(8, 8, 12) : RGB(22, 27, 46);
+    COLORREF footer_bg = g_opt.oled_mode ? RGB(0, 0, 0) : RGB(12, 16, 30);
+    fill_solid_rect(dc, OPT_PX1, OPT_PY1, OPT_PX2, OPT_PY2, panel_bg);
     draw_box_border(dc, OPT_PX1, OPT_PY1, OPT_PX2, OPT_PY2, RGB(212, 178, 96));
     draw_box_border(dc, OPT_PX1 + 2, OPT_PY1 + 2, OPT_PX2 - 2, OPT_PY2 - 2, RGB(88, 76, 48));
 
@@ -2168,7 +2180,7 @@ static void render_options_overlay(HDC dc) {
             fill_solid_rect(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, RGB(40, 56, 98));
             draw_box_border(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, RGB(140, 180, 245));
         } else if ((r & 1) == 1) {
-            fill_solid_rect(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, RGB(22, 27, 46));
+            fill_solid_rect(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, alt_bg);
         }
 
         BOOL is_action = (g_menu_tab == 2 && r == ACT_COUNT) ||
@@ -2214,7 +2226,7 @@ static void render_options_overlay(HDC dc) {
 
     /* Footer help bar + Close button */
     int fy1 = OPT_PY2 - 58;
-    fill_solid_rect(dc, OPT_PX1 + 12, fy1, OPT_PX2 - 12, OPT_PY2 - 12, RGB(12, 16, 30));
+    fill_solid_rect(dc, OPT_PX1 + 12, fy1, OPT_PX2 - 12, OPT_PY2 - 12, footer_bg);
     draw_box_border(dc, OPT_PX1 + 12, fy1, OPT_PX2 - 12, OPT_PY2 - 12, RGB(70, 82, 116));
     draw_text_rect(dc, g_font_small, RGB(224, 232, 248), OPT_PX1 + 22, fy1 + 2, OPT_PX2 - 110, fy1 + 24, cur_help, DT_LEFT | DT_END_ELLIPSIS);
     {
@@ -2241,7 +2253,7 @@ static void render_options_overlay(HDC dc) {
     BOOL cap_pad = (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0);
     if (cap_key || cap_pad) {
         int mx1 = 165, my1 = 225, mx2 = 635, my2 = 365;
-        fill_solid_rect(dc, mx1, my1, mx2, my2, RGB(14, 18, 34));
+        fill_solid_rect(dc, mx1, my1, mx2, my2, g_opt.oled_mode ? RGB(0, 0, 0) : RGB(14, 18, 34));
         draw_box_border(dc, mx1, my1, mx2, my2, cap_pad ? RGB(126, 220, 255) : RGB(236, 200, 108));
         draw_box_border(dc, mx1 + 2, my1 + 2, mx2 - 2, my2 - 2, RGB(104, 134, 196));
         char hdr[96], hint[64], sb[12];
@@ -2268,26 +2280,37 @@ static void render_options_overlay(HDC dc) {
 }
 
 static void apply_brightness_to_comp(void) {
-    if (!g_comp_bits || g_opt.brightness == 0) return;
+    if (!g_comp_bits || (g_opt.brightness == 0 && !g_opt.oled_mode)) return;
     int total = GAME_W * GAME_H;
     int b = g_opt.brightness;
+    int oled = g_opt.oled_mode;
     if (b < 0) {
         int scale = 100 + b; /* 60..90 */
         for (int i = 0; i < total; i++) {
             uint32_t px = g_comp_bits[i];
-            uint32_t r = ((px >> 16) & 0xFFu) * (uint32_t)scale / 100u;
-            uint32_t g = ((px >>  8) & 0xFFu) * (uint32_t)scale / 100u;
-            uint32_t bl = (px        & 0xFFu) * (uint32_t)scale / 100u;
+            uint32_t r  = ((px >> 16) & 0xFFu) * (uint32_t)scale / 100u;
+            uint32_t g  = ((px >>  8) & 0xFFu) * (uint32_t)scale / 100u;
+            uint32_t bl = ( px        & 0xFFu) * (uint32_t)scale / 100u;
+            if (oled && r <= 12u && g <= 12u && bl <= 12u) { g_comp_bits[i] = 0; continue; }
             g_comp_bits[i] = (r << 16) | (g << 8) | bl;
         }
-    } else {
+    } else if (b > 0) {
         int add = (b * 180) / 100;
         for (int i = 0; i < total; i++) {
             uint32_t px = g_comp_bits[i];
-            int r  = (int)((px >> 16) & 0xFFu) + add; if (r  > 255) r  = 255;
-            int g  = (int)((px >>  8) & 0xFFu) + add; if (g  > 255) g  = 255;
-            int bl = (int)( px        & 0xFFu) + add; if (bl > 255) bl = 255;
+            uint32_t r0 = (px >> 16) & 0xFFu, g0 = (px >> 8) & 0xFFu, b0 = px & 0xFFu;
+            if (oled && r0 <= 12u && g0 <= 12u && b0 <= 12u) { g_comp_bits[i] = 0; continue; }
+            int r  = (int)r0 + add; if (r  > 255) r  = 255;
+            int g  = (int)g0 + add; if (g  > 255) g  = 255;
+            int bl = (int)b0 + add; if (bl > 255) bl = 255;
             g_comp_bits[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
+        }
+    } else if (oled) {
+        for (int i = 0; i < total; i++) {
+            uint32_t px = g_comp_bits[i];
+            if (((px >> 16) & 0xFFu) <= 12u && ((px >> 8) & 0xFFu) <= 12u && (px & 0xFFu) <= 12u) {
+                g_comp_bits[i] = 0;
+            }
         }
     }
 }
@@ -2318,13 +2341,13 @@ static void present_to_window(HWND hwnd, HDC target_dc) {
 
     g_on_config_screen = check_on_config_screen();
     BOOL menu_open = (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0);
-    BOOL need_compose = menu_open || g_opt.brightness != 0 || g_opt.show_fps || g_on_config_screen;
+    BOOL need_compose = menu_open || g_opt.brightness != 0 || g_opt.oled_mode || g_opt.show_fps || g_on_config_screen;
 
     HDC src_dc = g_frame_dc;
     if (need_compose && g_comp_dc) {
         g_orig_bitblt(g_comp_dc, 0, 0, GAME_W, GAME_H, g_frame_dc, 0, 0, SRCCOPY);
         GdiFlush();
-        if (g_opt.brightness != 0) apply_brightness_to_comp();
+        if (g_opt.brightness != 0 || g_opt.oled_mode) apply_brightness_to_comp();
         if (g_on_config_screen && !menu_open) {
             char pill[32], kn[16];
             vk_to_name(g_opt.keys[ACT_OPTIONS], kn, sizeof(kn));
@@ -2493,7 +2516,8 @@ static void adjust_option(HWND hwnd, int delta) {
             case 4: g_opt.resizable_window = g_opt.resizable_window ? 0 : 1; display_dirty = TRUE; break;
             case 5: g_opt.always_on_top    = g_opt.always_on_top ? 0 : 1;    display_dirty = TRUE; break;
             case 6: g_opt.brightness   = clamp_i(g_opt.brightness + delta * 10, -40, 40); break;
-            case 7: g_opt.show_fps     = g_opt.show_fps ? 0 : 1; break;
+            case 7: g_opt.oled_mode    = g_opt.oled_mode ? 0 : 1; break;
+            case 8: g_opt.show_fps     = g_opt.show_fps ? 0 : 1; break;
         }
     } else if (g_menu_tab == 1) {
         switch (g_menu_row) {
