@@ -388,7 +388,7 @@ typedef struct {
     int resizable_window; /* 0/1 */
     int always_on_top;    /* 0/1 */
     int brightness;       /* -40..+40 step 10 */
-    int oled_mode;        /* 0/1: true #000000 pure-black UI & near-black crush for OLED displays */
+    int oled_mode;        /* 0/1: map near-black scene pixels to black */
     int show_fps;         /* 0/1 */
     /* Audio */
     int master_vol;       /* 0..100 step 5 */
@@ -2034,7 +2034,7 @@ static void get_row_info(int tab, int row, char *label, int lcap, char *val, int
             case 7:
                 str_copy(label, lcap, "OLED Mode");
                 str_copy(val, vcap, g_opt.oled_mode ? "On" : "Off");
-                str_copy(help, hcap, "True #000000 pure-black UI & deep blacks for OLED displays.");
+                str_copy(help, hcap, "Turn near-black scene pixels true black. Menu colors stay unchanged.");
                 break;
             case 8:
                 str_copy(label, lcap, "FPS Counter");
@@ -2143,9 +2143,9 @@ static void render_options_overlay(HDC dc) {
     }
 
     /* Main panel background + gold double border */
-    COLORREF panel_bg  = g_opt.oled_mode ? RGB(0, 0, 0) : RGB(18, 22, 38);
-    COLORREF alt_bg    = g_opt.oled_mode ? RGB(8, 8, 12) : RGB(22, 27, 46);
-    COLORREF footer_bg = g_opt.oled_mode ? RGB(0, 0, 0) : RGB(12, 16, 30);
+    COLORREF panel_bg  = RGB(18, 22, 38);
+    COLORREF alt_bg    = RGB(22, 27, 46);
+    COLORREF footer_bg = RGB(12, 16, 30);
     fill_solid_rect(dc, OPT_PX1, OPT_PY1, OPT_PX2, OPT_PY2, panel_bg);
     draw_box_border(dc, OPT_PX1, OPT_PY1, OPT_PX2, OPT_PY2, RGB(212, 178, 96));
     draw_box_border(dc, OPT_PX1 + 2, OPT_PY1 + 2, OPT_PX2 - 2, OPT_PY2 - 2, RGB(88, 76, 48));
@@ -2253,7 +2253,7 @@ static void render_options_overlay(HDC dc) {
     BOOL cap_pad = (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0);
     if (cap_key || cap_pad) {
         int mx1 = 165, my1 = 225, mx2 = 635, my2 = 365;
-        fill_solid_rect(dc, mx1, my1, mx2, my2, g_opt.oled_mode ? RGB(0, 0, 0) : RGB(14, 18, 34));
+        fill_solid_rect(dc, mx1, my1, mx2, my2, RGB(14, 18, 34));
         draw_box_border(dc, mx1, my1, mx2, my2, cap_pad ? RGB(126, 220, 255) : RGB(236, 200, 108));
         draw_box_border(dc, mx1 + 2, my1 + 2, mx2 - 2, my2 - 2, RGB(104, 134, 196));
         char hdr[96], hint[64], sb[12];
