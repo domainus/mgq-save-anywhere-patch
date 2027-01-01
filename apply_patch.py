@@ -780,6 +780,31 @@ def patch_exe(src_exe: str, out_exe: str, town_map_entries: list[tuple[int, int]
         padded = new_str + b"\x00" * (len(old_b) - len(new_str))
         exe[raw_off:raw_off+len(old_b)] = padded
 
+    # Native window controls bypass the in-game confirmation overlay.
+    for offset, source, english in (
+        (0x7B378, "セーブメニュー", "Save Menu"),
+        (0x7B388, "セーブ", "Save"),
+        (0x7B390, "ロードメニュー", "Load Menu"),
+        (0x7B3A0, "ロード", "Load"),
+        (0x7B4D4, "%sにセーブします。よろしいですか？", "Save to %s?"),
+        (0x7B4F8, "%sをロードします。よろしいですか？", "Load %s?"),
+        (0x7B51C, "リセットします。よろしいですか？", "Reset the game?"),
+        (0x7B540, "終了します。よろしいですか？", "Quit the game?"),
+        (0x83908, "セーブデータが壊れています。", "Save data is corrupt."),
+        (0x83930, "セーブデータが壊れています。", "Save data is corrupt."),
+        (0x86C28, "セーブデータが大きすぎます", "Save data is too large"),
+        (0x91DE8, "終了しますか？", "Quit the game?"),
+        (0x91E68, "終了確認", "Quit"),
+        (0x91EE8, "リセットしますか？", "Reset the game?"),
+        (0x91F68, "リセット確認", "Reset"),
+        (0x920F0, "プログラム制作 高橋直樹", "Naoki Takahashi"),
+    ):
+        old = source.encode("cp932") + b"\0"
+        new = english.encode("ascii") + b"\0"
+        require(exe[offset:offset+len(old)] == old, f"Unexpected native text at {offset:#x}")
+        require(len(new) <= len(old), f"Native text too long at {offset:#x}")
+        exe[offset:offset+len(old)] = new.ljust(len(old), b"\0")
+
     # Win32 DLGTEMPLATE in .rsrc (exact same UTF-16LE length preserves struct alignment)
     rsrc_patches = [
         (0x10A99E, "文字列入力".encode("utf-16le"), "Input".encode("utf-16le")),
@@ -1361,6 +1386,50 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         "\treturn",
     ]
     raw_lines.extend(s.encode("cp932") + b"\n" for s in confirm_sub)
+
+    # Keep dialogue offsets stable for existing saves. Put spare bytes before
+    # the final wait/page command, never after it or inside a control sequence.
+    dialogue_edits = {
+        2539: ("Of couse... that's right.", "Of course... right."),
+        7172: ("all the passerbys", "all passersby"),
+        8971: ("the the sea", "the sea"),
+        9277: ("effecting you", "affecting you"),
+        11823: ("sorceror", "sorcerer"),
+        16527: ("the the King", "the King"),
+        26074: ("be be able", "be able"),
+        30859: ("Its been 500 years since we last", "It's been 500 years since we"),
+        33196: ("Besides, its been", "Anyway, it's been"),
+        34356: ("its been a while since I've seen", "it's been a while since I saw"),
+        42706: ("a child of a human and a angel", "part human and part angel"),
+        68824: ("membrance", "membrane"),
+        68852: ("membrance", "membrane"),
+        68879: ("membrance", "membrane"),
+        89669: ("out out all", "out all"),
+        96709: ("Not only is the Jellyfish Girl's tentacles massaging my penis, but the the rest",
+                "Not only are the Jellyfish Girl's tentacles massaging my penis, but the rest"),
+        97614: ("outisde", "outside"),
+        113949: ("the the digestion", "digestion"),
+        118066: ("allow me to give you a final kiss goobye", "let me give you a final kiss goodbye"),
+        150165: ("pregnate", "pregnant"),
+        186163: ("into into", "into"),
+        189600: ("My soul itself feels like its been", "My very soul feels like it's been"),
+        220107: ("milleniums", "millennia"),
+        227822: ("I had reached a orgasm", "I'd reached an orgasm"),
+        233134: ("you're feeling so good from beind", "you feel so good from being"),
+        345216: ("the the sea", "the sea"),
+        346086: ("sorceror", "sorcerer"),
+        361925: ("Oh, I'm so embarassed", "Oh, I'm embarrassed"),
+        375901: ("reverbates around my body, causing my body to ache all over",
+                 "reverberates through my body, making me ache all over"),
+    }
+    for ln, (before, after) in dialogue_edits.items():
+        line = raw_lines[ln - 1].decode("cp932").rstrip("\n")
+        require(line.startswith(">") and line.count(before) == 1, f"Unexpected dialogue at L{ln}")
+        edited = line.replace(before, after).rstrip(" ")
+        require(edited[-1] in ("@", "\\"), f"Missing dialogue terminator at L{ln}")
+        padding = len(line.encode("cp932")) - len(edited.encode("cp932"))
+        require(padding >= 0, f"Dialogue grew at L{ln}")
+        replace_exact(ln, ln, [edited[:-1] + " " * padding + edited[-1]])
 
     # Verify ZERO remaining '..' two-dot ellipsis typos in '>' dialogue lines!
     rem_dot2 = [i+1 for i, b in enumerate(raw_lines) if b.startswith(b">") and dot2_re.search(b.decode("cp932", "replace"))]

@@ -1,4 +1,4 @@
-# Monster Girl Quest! Complete Trilogy — Save Anywhere, Options Overlay, Gamescope Save UI, Bugfix & Rebindable Controller Patch (v6.5.4)
+# Monster Girl Quest! Complete Trilogy — Save Anywhere, Options Overlay, Gamescope Save UI, Bugfix & Rebindable Controller Patch (v6.5.5)
 
 A deterministic, SHA-256-verified binary + script patcher, 18 English UI bitmap replacements, and a zero-CRT XInput controller DLL for **Monster Girl Quest! Final Chapter / Complete Trilogy** running RogueTranslations' **Complete Updated Patch v1.1** (Jan 2, 2014, word-wrap `mon_que.exe`).
 
@@ -86,7 +86,7 @@ Held digital buttons, analog Left Stick directions, and LT/RT are automatically 
 - MGQ Part 3 (`もんむす・くえすと！終章`) with **RogueTranslations Complete Updated Patch v1.1** installed (optional: Parts 1 & 2 `arc.nsa` / `arc1.nsa` copied in and combined via *Extras → Convert*).
 
 ### Drag & Drop Install (Recommended — No Python Required)
-1. Download `MGQ-Save-Anywhere-Patch-v6.5.4-DragAndDrop.zip` from the [latest release](https://github.com/domainus/mgq-save-anywhere-patch/releases/latest).
+1. Download `MGQ-Save-Anywhere-Patch-v6.5.5-DragAndDrop.zip` from the [latest release](https://github.com/domainus/mgq-save-anywhere-patch/releases/latest).
 2. Extract all files directly into your MGQ folder (`もんむす・くえすと！終章`, beside `mon_que.exe` and `nscript.dat`), allowing the 18 English `system/*.jpg` button overrides when prompted.
 3. Launch `mon_que.exe` normally — works on Windows, Proton, Steam Deck, and SteamOS with **no Python** and **no launch options** required:
    - `mon_que.exe` loads `dll\nsogg2.dll` natively before reading `nscript.dat`, forwards all audio calls to your untouched `nsogg2.dll`, applies all 9 binary hooks & font/localization fixes in RAM, builds a cached CRC32-verified `dll\nsc.dat` on first launch (leaving `nscript.dat` untouched), and loads `mgq_pad.dll`.
