@@ -1101,7 +1101,7 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         '\tlen %sub2,$sub2:len %sub3,$%sub1:if %sub2<%sub3 mid $savetext,$%sub1,%sub2,88',
         '\tlen %sub1,$savetext:if %sub1=0 mov $savetext,"Saved Game"',
         '\tlen %sub1,$savetext:mov %sub2,%sub1+1:if %sub1/2<%sub2/2 add $savetext," "',
-        '\tmov $savetime,":s/20,20,0,0,0;#FF0000"+$savemonth+"/"+$saveday+" "+$savehour+":"+$saveminute',
+        '\tgosub *mgq_date:mov $savetime,":s/20,20,0,0,0;#FF0000"+$savemonth+"/"+$saveday+" "+$savehour+":"+$saveminute',
         '\tlen %sub1,$savetime:mov %sub2,%sub1+1:if %sub1/2<%sub2/2 add $savetime," "',
     ])
 
@@ -1238,6 +1238,13 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
         replace_line_keep_count(ln, txt)
 
     require(len(raw_lines) == orig_line_count, f"Line count changed before append: {len(raw_lines)} != {orig_line_count}")
+
+    # Save conversion immediately, even if the process exits before gloval.sav
+    # is flushed. Keep both call sites the same size for old script positions.
+    require(raw_lines[305435].startswith(b";==="), "Unexpected startup block")
+    require(raw_lines[307421] == b"mov %tougou,2\n", "Unexpected conversion event")
+    replace_exact(305436, 305436, ["gosub *mgq_restore_aio"])
+    replace_exact(307422, 307422, ["gosub *mgqaio"])
 
     # H1 STRICT LEGACY COMPATIBILITY INVARIANT (lines 1..371050):
     orig_off = 0
@@ -1387,6 +1394,52 @@ def patch_nscript(src_nsc: str, out_nsc: str) -> None:
     ]
     raw_lines.extend(s.encode("cp932") + b"\n" for s in confirm_sub)
 
+    # The native conversion checks both chapters by loading their sprites
+    # before calling *mgqaio. Never infer a successful conversion from files alone.
+    aio_sub = [
+        "*mgq_restore_aio",
+        r'fileexist %sub1,"save\mgq_aio.flag"',
+        "if %sub1=0 && %tougou=2 gosub *mgqaio",
+        'fileexist %sub4,"arc.nsa"',
+        'fileexist %sub2,"arc1.nsa"',
+        'fileexist %sub3,"arc2.nsa"',
+        "if %sub4=0 goto *mgq_missing_parts",
+        "if %sub2=0 goto *mgq_missing_parts",
+        "if %sub3=0 goto *mgq_missing_parts",
+        "if %sub1=1 mov %tougou,2",
+        "return",
+        "*mgq_missing_parts",
+        "if %tougou=2 mov %tougou,0",
+        "return",
+        "*mgqaio",
+        "mov %tougou,2",
+        r'filecreate "save\mgq_aio.flag"',
+        "return",
+    ]
+    raw_lines.extend((line + "\n").encode("ascii") for line in aio_sub)
+
+    # Legacy releases used full-width numerals in slot metadata. Format
+    # only the display copy, after extracting the comment at its byte offset.
+    date_sub = ["*mgq_date"]
+    for field in ("savemonth", "saveday", "savehour", "saveminute"):
+        date_sub.extend([
+            f"len %sub1,${field}",
+            f"if %sub1=4 mov $sub1,${field}:gosub *mgq_digits:mov ${field},$sub1",
+        ])
+    date_sub.extend([
+        "return",
+        "*mgq_digits",
+        "mid $sub2,$sub1,0,2:mid $sub3,$sub1,2,2",
+        "for %sub2=0 to 9",
+        "itoa2 $sub1,%sub2",
+        "if $sub2=$sub1 itoa $sub2,%sub2",
+        "if $sub3=$sub1 itoa $sub3,%sub2",
+        "next",
+        "mov $sub1,$sub2+$sub3",
+        "return",
+    ])
+    raw_lines.extend((line + "\n").encode("ascii") for line in date_sub)
+
     # Keep dialogue offsets stable for existing saves. Put spare bytes before
     # the final wait/page command, never after it or inside a control sequence.
     dialogue_edits = {
@@ -1533,6 +1586,7 @@ def main() -> None:
     patch_exe(exe_bak, exe_path, town_offsets)
     patch_nscript(nsc_bak, nsc_path)
     patch_envdata(game_dir)
+    os.makedirs(os.path.join(game_dir, "save"), exist_ok=True)
 
     if not args.no_controller:
         src_dll = os.path.join(repo_root, "dist", "mgq_pad.dll")
@@ -1557,7 +1611,7 @@ def main() -> None:
                 art_count += 1
             print(f"[ART] Installed {art_count} English UI bitmap assets in system/")
 
-    print("\nDone! Your save/ directory was not modified.")
+    print("\nDone! Existing save files were preserved.")
 
 
 if __name__ == "__main__":

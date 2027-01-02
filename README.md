@@ -1,12 +1,16 @@
-# Monster Girl Quest! Complete Trilogy — Save Anywhere, Options Overlay, Gamescope Save UI, Bugfix & Rebindable Controller Patch (v6.5.5)
+# Monster Girl Quest! Complete Trilogy — Save Anywhere, Native Configure UI, Gamescope Save UI, Bugfix & Rebindable Controller Patch (v6.5.6)
 
 A deterministic, SHA-256-verified binary + script patcher, 18 English UI bitmap replacements, and a zero-CRT XInput controller DLL for **Monster Girl Quest! Final Chapter / Complete Trilogy** running RogueTranslations' **Complete Updated Patch v1.1** (Jan 2, 2014, word-wrap `mon_que.exe`).
 
-No copyrighted game archives (`.nsa`), executables, or scripts are distributed in this repository; `apply_patch.py` patches your local installation in-place while creating `.pre-savefix` backups and leaving your `save/` folder untouched.
+No copyrighted game archives (`.nsa`), executables, or scripts are distributed in this repository; `apply_patch.py` patches your local installation in-place while creating `.pre-savefix` backups and preserving existing save files.
 
 ---
 
-**Graphics → OLED Mode** maps near-black scene pixels to true black and leaves the Options overlay colors unchanged.
+**Graphics → OLED Mode** darkens near-neutral backgrounds connected to the screen edges. The engine supplies a flattened frame, so the filter skips isolated dark details, protects the dialogue area and leaves menus alone.
+
+**Resizable Window** remembers your last windowed size. Select a resolution preset to reset it. The minimum client size is 400×300. Clicks in the black bars are ignored.
+
+**Trilogy conversion** requires all three chapter archives. Run **Extras → Convert** once. After successful conversion the title logo drops “Part 3”. The patch records this in `save/mgq_aio.flag` and also recognizes an existing converted global save. Keep this marker with your saves. A missing chapter temporarily disables trilogy mode. Restoring the archives re-enables it.
 
 ## Features
 
@@ -36,6 +40,8 @@ Secondary Win32 `#32770` popups (`yesnobox` / `input`) get hidden behind the ful
 - **Hook 7 (`0x43EC1D`, `0x433B57` -> `0x781760`):** Propagates optional Input dialog cancellation (`Escape` / window Close / controller `B` or `Start`) via `getret`, aborting `*save_yesno` before `savegame` ever runs.
 - `*save_yesno` checks `getret` after `savegame` before overwriting `saveN.bmp`, global comment metadata, or `%savenew`.
 
+Legacy save timestamps display as ASCII digits. The patch leaves slot comments and saved timestamps intact.
+
 ### 4. Text Box Centering, Rendering, Font & Complete English Localization
 - **Y-axis text box centering:** Centers 4-line dialogue text inside `window1.bmp` (`y=445 -> 460`) and 3-line battle text inside `window2.bmp` (`y=435 -> 441`, keeping the animated click cursor cleanly inside the lower border).
 - **Hook 2 (`0x42E70B -> 0x781400`):** Clamps negative `mid()` lengths to 0 and trims any dangling trailing CP932 lead byte before NUL termination.
@@ -51,7 +57,7 @@ Secondary Win32 `#32770` popups (`yesnobox` / `input`) get hidden behind the ful
 
 ### 5. Graphics Scaler, Audio Controls, Rebindable Keys, In-Game Options Overlay & Console-Native XInput Controller (`mgq_pad.dll` v4)
 - **Hook 6 (`0x461E82 -> 0x781720`):** Loads `mgq_pad.dll` (zero-CRT, pinned for process lifetime, imports only `KERNEL32.dll`, `USER32.dll`, `GDI32.dll`, `WINMM.dll`) after `ShowWindow(hMainWnd)` and passes `hMainWnd` to `mgq_pad_init`.
-- **In-Game Tabbed Options Overlay (`mgq_options.ini`):** Open anytime with **`F10`**, **`LB + RB`** on controller, or the **`Options (F10)`** button on MGQ's Configure screen (rendered directly onto the `800×600` canvas — zero Win32 popups, fully Gamescope/SteamOS-safe; supports Mouse, Keyboard, and XInput Gamepad):
+- **Unified Native Configure Menu (`mgq_options.ini`):** Natively integrated into MGQ's **Configure** screen from the Title Screen, In-Game Menu (`Config`), and Music Room as a seamless 6-tab MGQ interface (**Game · Graphics · Audio · Keys · Gamepad · Gameplay**), rendered in MGQ's native black-and-crimson style with zero extra assets; also accessible anytime via **`F10`** or **`LB + RB`** on controller (zero Win32 popups, fully Gamescope/SteamOS-safe; supports Mouse, Keyboard, and XInput Gamepad):
   - **Graphics:** Display Mode (`Windowed`, `Borderless`, `Windowed Fullscreen`, `Fullscreen`), Resolution (`800×600` through `2560×1440` + `Fit Screen`), Aspect Ratio (`Keep 4:3` with black bars / `Stretch`), Scaling Filter (`Smooth` bilinear / `Sharp` nearest-neighbor), Resizable Window (`WS_THICKFRAME | WS_MAXIMIZEBOX`), Always on Top, Screen Brightness (`-40%`..`+40%`), and FPS Counter. Implemented via zero-flicker GDI `BitBlt`/`StretchBlt` IAT hooks with hardware GPU scaling (Direct3D 9 / DXVK Vulkan primary, OpenGL 1.2+ fallback, automatic GDI fallback) and pixel-accurate mouse and controller coordinate remapping.
   - **Audio:** Live Master, Music (BGM), and Sound Effects (SE) volume sliders (`0%`–`100%`), Mute All Audio, and Mute When Unfocused via DirectSound COM vtable hooks (`IDirectSound::CreateSoundBuffer` / `IDirectSoundBuffer::SetVolume`) and `waveOutSetVolume` scaling.
   - **Keys:** Rebindable keyboard bindings (Advance/Confirm, Cancel/Menu, Fast Skip, Backlog/Scroll Up, Scroll Down, Auto-Read, Hide Text Window, Quick-Save, Quick-Load, Toggle Fullscreen, Options Menu) with in-overlay key capture and Reset Keys.
@@ -86,13 +92,13 @@ Held digital buttons, analog Left Stick directions, and LT/RT are automatically 
 - MGQ Part 3 (`もんむす・くえすと！終章`) with **RogueTranslations Complete Updated Patch v1.1** installed (optional: Parts 1 & 2 `arc.nsa` / `arc1.nsa` copied in and combined via *Extras → Convert*).
 
 ### Drag & Drop Install (Recommended — No Python Required)
-1. Download `MGQ-Save-Anywhere-Patch-v6.5.5-DragAndDrop.zip` from the [latest release](https://github.com/domainus/mgq-save-anywhere-patch/releases/latest).
+1. Back up your `system/` folder. Download the drag-and-drop ZIP from the [latest release](https://github.com/domainus/mgq-save-anywhere-patch/releases/latest).
 2. Extract all files directly into your MGQ folder (`もんむす・くえすと！終章`, beside `mon_que.exe` and `nscript.dat`), allowing the 18 English `system/*.jpg` button overrides when prompted.
 3. Launch `mon_que.exe` normally — works on Windows, Proton, Steam Deck, and SteamOS with **no Python** and **no launch options** required:
    - `mon_que.exe` loads `dll\nsogg2.dll` natively before reading `nscript.dat`, forwards all audio calls to your untouched `nsogg2.dll`, applies all 9 binary hooks & font/localization fixes in RAM, builds a cached CRC32-verified `dll\nsc.dat` on first launch (leaving `nscript.dat` untouched), and loads `mgq_pad.dll`.
    - Open **Options** anytime with **F10** or **LB + RB**; press **F11** (or **Back/View**) to toggle Windowed Fullscreen.
 
-To uninstall, delete the `dll` folder, `mgq_pad.dll`, and `mgq_options.ini`. Your original `mon_que.exe`, `nscript.dat`, and `save/` folder are never modified.
+To uninstall, remove only the files supplied by the ZIP and the generated `dll/nsc.dat`. Restore any replaced UI images from your backup. Keep your `system/` and `save/` folders.
 
 ### Alternative: CLI In-Place Patcher (Python 3.10+)
 

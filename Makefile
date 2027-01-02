@@ -17,3 +17,8 @@ dist/nsogg2.dll: src/mgq_loader.c
 clean:
 	@if [ -e dist/mgq_pad.dll ]; then rm -- dist/mgq_pad.dll; fi
 	@if [ -e dist/nsogg2.dll ]; then rm -- dist/nsogg2.dll; fi
+
+.PHONY: display-test
+display-test: tests/display.c src/mgq_pad.c
+	@mkdir -p dist
+	$(CC) $(CFLAGS) $< -o dist/display-test.exe -luser32 -lkernel32 -lgdi32 -lwinmm

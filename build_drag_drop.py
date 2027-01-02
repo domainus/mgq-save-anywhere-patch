@@ -149,7 +149,7 @@ Prerequisites:
 Install:
   1. Extract all files from this ZIP directly into your MGQ folder
      (the folder containing mon_que.exe and nscript.dat).
-     No existing game files are overwritten.
+     Back up the system folder first. The ZIP includes replacement UI images.
   2. Launch mon_que.exe normally — works on Windows, Proton, Steam Deck, and
      SteamOS with no Python and no launch options required.
 
@@ -162,14 +162,16 @@ How it works:
     support, and in-game Options overlay.
 
 Controls:
-  - Open Options anytime with F10 or LB + RB on controller (or Options on Configure).
+  - Open Configure from the Title Screen or In-Game Menu (Game / Graphics /
+    Audio / Keys / Gamepad / Gameplay tabs), or press F10 / LB + RB anytime.
   - Press F11 (or Back/View on controller) to toggle Windowed Fullscreen.
-  - Settings are saved to mgq_options.ini.
+  - Settings and the last manual window size are saved to mgq_options.ini.
+  - With all three chapters installed, use Extras > Convert once.
+    Keep save/mgq_aio.flag with your saves to remember conversion.
 
 Uninstall:
-  - Delete the `dll` folder, `mgq_pad.dll`, `mgq_options.ini`, and `system`
-    folder. Your original mon_que.exe, nscript.dat, and save/ folder are never
-    modified.
+  - Remove only the patch files from this ZIP and the generated dll/nsc.dat.
+    Restore replaced images from backup. Keep the system and save folders.
 """
 
 

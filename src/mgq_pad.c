@@ -190,6 +190,8 @@ static int iabs32(int v) { return v < 0 ? -v : v; }
 #define WM_MGQ_APPLY_AUDIO   (WM_APP + 46)
 #define WM_MGQ_RAW_MOUSE     (WM_APP + 47)
 #define WM_MGQ_PAD_CAPTURED  (WM_APP + 48)
+#define WM_MGQ_CONFIG_TAB    (WM_APP + 49)
+#define MGQ_RESIZE_TIMER_ID 0x4D47512u
 #define MGQ_CAPTURE_TIMER_ID 0x4D47511u
 
 /* Unified XInput + Trigger button bitmask constants */
@@ -249,7 +251,7 @@ static const char *const ACTION_NAMES[ACT_COUNT] = {
     "Quick-Save",
     "Quick-Load",
     "Toggle Fullscreen",
-    "Options Menu"
+    "Configure Menu"
 };
 
 static const char *const ACTION_INI_KEYS[ACT_COUNT] = {
@@ -382,6 +384,7 @@ static const float STICK_SPEED_MULT[] = { 0.6f, 1.0f, 1.5f, 2.0f };
 typedef struct {
     /* Graphics */
     int display_mode;     /* 0=Windowed, 1=Borderless, 2=Windowed Fullscreen, 3=Fullscreen */
+    int window_w, window_h; /* last manually resized client, zero for a preset */
     int resolution;       /* index in RESOLUTIONS */
     int aspect_mode;      /* 0=Keep 4:3, 1=Stretch */
     int scale_filter;     /* 0=Smooth, 1=Sharp */
@@ -506,6 +509,7 @@ static void options_reset_controls(void) {
 static void options_reset_defaults(void) {
     g_opt.display_mode     = 0;
     g_opt.resolution       = 0;
+    g_opt.window_w = g_opt.window_h = 0;
     g_opt.aspect_mode      = 0;
     g_opt.scale_filter     = 0;
     g_opt.resizable_window = 1;
@@ -548,6 +552,8 @@ static void options_save(void) {
     #define EMIT_INT(k, v) do { str_cat(out, sizeof(out), k "="); int_to_str((v), nb, sizeof(nb)); str_cat(out, sizeof(out), nb); str_cat(out, sizeof(out), "\r\n"); } while (0)
     EMIT_INT("display_mode",     g_opt.display_mode);
     EMIT_INT("resolution",       g_opt.resolution);
+    EMIT_INT("window_width",     g_opt.window_w);
+    EMIT_INT("window_height",    g_opt.window_h);
     EMIT_INT("aspect_mode",      g_opt.aspect_mode);
     EMIT_INT("scale_filter",     g_opt.scale_filter);
     EMIT_INT("resizable_window", g_opt.resizable_window);
@@ -692,6 +698,8 @@ static void options_load(void) {
             int iv = str_to_int(v);
             if      (str_eq_ci(k, "display_mode"))     g_opt.display_mode     = clamp_i(iv, 0, NUM_DISPLAY_MODES - 1);
             else if (str_eq_ci(k, "resolution"))       g_opt.resolution       = clamp_i(iv, 0, NUM_RESOLUTIONS - 1);
+            else if (str_eq_ci(k, "window_width"))     g_opt.window_w = (iv >= 400 && iv <= 16384) ? iv : 0;
+            else if (str_eq_ci(k, "window_height"))    g_opt.window_h = (iv >= 300 && iv <= 16384) ? iv : 0;
             else if (str_eq_ci(k, "aspect_mode"))      g_opt.aspect_mode      = clamp_i(iv, 0, 1);
             else if (str_eq_ci(k, "scale_filter"))     g_opt.scale_filter     = clamp_i(iv, 0, 1);
             else if (str_eq_ci(k, "resizable_window")) g_opt.resizable_window = iv ? 1 : 0;
@@ -1135,6 +1143,7 @@ static LONG g_orig_exstyle = 0;
 static BOOL g_native_fs = FALSE;
 static int g_last_win_mode = 0;
 static BOOL g_bars_dirty = TRUE;
+static BOOL g_resize_pending, g_applying_display, g_save_size, g_sizing;
 
 /* Offscreen 800x600 top-down DIBSection mirror + compose buffer (GUI thread only) */
 static HDC g_frame_dc = NULL;
@@ -1143,8 +1152,10 @@ static uint32_t *g_frame_bits = NULL;
 static HDC g_comp_dc = NULL;
 static HBITMAP g_comp_bmp = NULL;
 static uint32_t *g_comp_bits = NULL;
-static HFONT g_font_title = NULL;
+static HFONT g_font_header = NULL;
+static HFONT g_font_tab = NULL;
 static HFONT g_font_ui = NULL;
+static HFONT g_font_ui_sm = NULL;
 static HFONT g_font_small = NULL;
 
 /* FPS counter tracking */
@@ -1152,13 +1163,15 @@ static DWORD g_fps_last_tick = 0;
 static int g_fps_frames = 0;
 static int g_fps_value = 60;
 
-/* Options Overlay UI state (GUI thread only, read via atomics from pad thread) */
+/* Native MGQ Configure UI state (GUI thread only, read via atomics from pad thread) */
 static volatile LONG g_menu_open = 0;
+static volatile LONG g_on_config_atomic = 0;
 static volatile LONG g_capturing_key = 0;
 static volatile LONG g_capturing_pad = 0;
 static volatile LONG g_capture_pad_gen = 0;
 static int g_menu_tab = 0;     /* 0=Graphics, 1=Audio, 2=Keys, 3=Gamepad, 4=Gameplay */
 static int g_menu_row = 0;
+static BOOL g_menu_from_config = FALSE;
 static int g_capture_act = 0;
 static int g_capture_pad_act = 0;
 static DWORD g_capture_deadline = 0;
@@ -1171,24 +1184,71 @@ static BOOL g_dragging_slider = FALSE;
 static int g_last_hover_sx = -10000;
 static int g_last_hover_sy = -10000;
 static BOOL g_on_config_screen = FALSE;
-static BOOL g_hover_cfg_btn = FALSE;
+static int g_hover_tab = -1;
+static BOOL g_hover_return = FALSE;
 
-/* Clickable "Options (F10)" pill on MGQ's *config screen (800x600 coords) */
-#define CFG_OPT_X1 650
-#define CFG_OPT_Y1 556
-#define CFG_OPT_X2 786
-#define CFG_OPT_Y2 588
+/* Native MGQ Configure geometry in 800x600 canvas space (pixel-locked to system/configback.jpg) */
+#define MGQ_RED           RGB(237, 27, 36)
+#define MGQ_RED_HOVER     RGB(255, 82, 82)
+#define MGQ_RED_DIM       RGB(128, 22, 28)
+#define MGQ_RED_MUTED     RGB(72, 16, 20)
+#define MGQ_RED_ROW_SEP   RGB(46, 10, 14)
+#define MGQ_RED_TINT      RGB(30, 5, 8)
+#define MGQ_TAB_HOVER_BG  RGB(18, 4, 6)
 
-/* Options panel geometry in 800x600 canvas space */
-#define OPT_PX1 52
-#define OPT_PY1 34
-#define OPT_PX2 748
-#define OPT_PY2 566
-#define OPT_TAB_Y1 46
-#define OPT_TAB_Y2 80
-#define OPT_LIST_Y1 92
-#define OPT_ROW_H 30
-#define OPT_TAB_COUNT 5
+#define CFG_TAB_Y1        15
+#define CFG_TAB_Y2        43
+#define CFG_ROW_X1        28
+#define CFG_ROW_X2        772
+#define CFG_SLIDER_X1     420
+#define CFG_SLIDER_X2     676
+#define CFG_CHOICE_X1     468
+#define CFG_CHOICE_X2     756
+#define CFG_RET_X1        16
+#define CFG_RET_Y1        552
+#define CFG_RET_X2        124
+#define CFG_RET_Y2        590
+#define OPT_TAB_COUNT     5
+
+static BOOL get_tab_rect(BOOL include_game_tab, int idx, int *x1, int *y1, int *x2, int *y2) {
+    int count = include_game_tab ? (OPT_TAB_COUNT + 1) : OPT_TAB_COUNT;
+    if (idx < 0 || idx >= count) return FALSE;
+    int start_x = include_game_tab ? 166 : 186;
+    int tab_w   = include_game_tab ? 98  : 114;
+    int gap     = include_game_tab ? 5   : 6;
+    int tx1 = start_x + idx * (tab_w + gap);
+    if (x1) *x1 = tx1;
+    if (y1) *y1 = CFG_TAB_Y1;
+    if (x2) *x2 = tx1 + tab_w;
+    if (y2) *y2 = CFG_TAB_Y2;
+    return TRUE;
+}
+
+static int hit_test_tab(BOOL include_game_tab, int gx, int gy) {
+    if (gy < CFG_TAB_Y1 - 2 || gy > CFG_TAB_Y2 + 2) return -1;
+    int count = include_game_tab ? (OPT_TAB_COUNT + 1) : OPT_TAB_COUNT;
+    for (int i = 0; i < count; i++) {
+        int x1, y1, x2, y2;
+        get_tab_rect(include_game_tab, i, &x1, &y1, &x2, &y2);
+        if (gx >= x1 && gx <= x2) return i;
+    }
+    return -1;
+}
+
+static BOOL is_in_return_btn(int gx, int gy) {
+    return (gx >= CFG_RET_X1 && gx <= CFG_RET_X2 && gy >= CFG_RET_Y1 && gy <= CFG_RET_Y2);
+}
+
+static void get_list_geom(int tab, int *out_y1, int *out_row_h) {
+    switch (tab) {
+        case 0: *out_y1 = 64; *out_row_h = 44; break; /* 9 rows */
+        case 1: *out_y1 = 72; *out_row_h = 54; break; /* 5 rows */
+        case 2: *out_y1 = 60; *out_row_h = 34; break; /* 12 rows */
+        case 3: *out_y1 = 60; *out_row_h = 34; break; /* 12 rows */
+        case 4: *out_y1 = 72; *out_row_h = 54; break; /* 4 rows */
+        default: *out_y1 = 64; *out_row_h = 40; break;
+    }
+}
 
 static int tab_row_count(int tab) {
     switch (tab) {
@@ -1255,15 +1315,16 @@ static BOOL get_present_rect(HWND hwnd, int *ox, int *oy, int *ow, int *oh, int 
     return TRUE;
 }
 
-static void client_to_game_xy(HWND hwnd, int cx, int cy, int *gx, int *gy) {
+static BOOL client_to_game_xy(HWND hwnd, int cx, int cy, int *gx, int *gy) {
     int ox, oy, ow, oh, cw, ch;
     if (!get_present_rect(hwnd, &ox, &oy, &ow, &oh, &cw, &ch) || ow <= 0 || oh <= 0) {
-        *gx = cx; *gy = cy; return;
+        *gx = cx; *gy = cy; return FALSE;
     }
     int x = ((cx - ox) * GAME_W) / ow;
     int y = ((cy - oy) * GAME_H) / oh;
     *gx = clamp_i(x, 0, GAME_W - 1);
     *gy = clamp_i(y, 0, GAME_H - 1);
+    return cx >= ox && cx < ox + ow && cy >= oy && cy < oy + oh;
 }
 
 static void game_to_client_xy(HWND hwnd, int gx, int gy, int *cx, int *cy) {
@@ -1382,10 +1443,12 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
         SetClassLongA(hwnd, GCL_HBRBACKGROUND, (LONG)(intptr_t)GetStockObject(BLACK_BRUSH));
     }
     if (!force && g_opt.display_mode == 0 && g_opt.resolution == 0 &&
-        !g_opt.resizable_window && !g_opt.always_on_top) {
+        !g_opt.window_w && !g_opt.resizable_window && !g_opt.always_on_top) {
         return;
     }
 
+    g_applying_display = TRUE;
+    g_save_size = FALSE;
     g_native_fs = ns_is_native_fs();
     if (g_native_fs && g_opt.display_mode != 3) {
         set_native_fullscreen(hwnd, FALSE);
@@ -1405,11 +1468,17 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
         SetWindowLongA(hwnd, GWL_EXSTYLE, g_orig_exstyle);
         int wx, wy, ww, wh, cw, ch;
         get_work_area(hwnd, &wx, &wy, &ww, &wh);
-        compute_res_client(g_opt.resolution, ww, wh, 16, 48, &cw, &ch);
-        RECT r = { 0, 0, cw, ch };
-        AdjustWindowRectEx(&r, (DWORD)style, GetMenu(hwnd) != NULL, (DWORD)g_orig_exstyle);
-        int ow = r.right - r.left;
-        int oh = r.bottom - r.top;
+        RECT frame = {0};
+        AdjustWindowRectEx(&frame, (DWORD)style, GetMenu(hwnd) != NULL, (DWORD)g_orig_exstyle);
+        int fw = frame.right - frame.left, fh = frame.bottom - frame.top;
+        compute_res_client(g_opt.resolution, ww, wh, fw, fh, &cw, &ch);
+        if (g_opt.window_w && g_opt.window_h) {
+            cw = g_opt.window_w;
+            ch = g_opt.window_h;
+        }
+        if (ww - fw >= 400 && cw > ww - fw) cw = ww - fw;
+        if (wh - fh >= 300 && ch > wh - fh) ch = wh - fh;
+        int ow = cw + fw, oh = ch + fh;
         int px = wx + ((ww > ow) ? (ww - ow) / 2 : 0);
         int py = wy + ((wh > oh) ? (wh - oh) / 2 : 0);
         SetWindowPos(hwnd, z_order, px, py, ow, oh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
@@ -1447,6 +1516,7 @@ static void apply_display_mode(HWND hwnd, BOOL force) {
             SetWindowPos(hwnd, z_order, mx, my, mw, mh, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         }
     }
+    g_applying_display = FALSE;
     g_bars_dirty = TRUE;
     {
         POINT sp;
@@ -1948,16 +2018,22 @@ static void ensure_gdi_buffers(HDC ref_dc) {
         g_comp_bmp = CreateDIBSection(ref_dc, &bmi, DIB_RGB_COLORS, (void **)&g_comp_bits, NULL, 0);
         SelectObject(g_comp_dc, g_comp_bmp);
     }
-    if (!g_font_title) {
-        g_font_title = CreateFontA(-18, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
-                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                   DEFAULT_PITCH | FF_SWISS, "MS Gothic");
-        g_font_ui    = CreateFontA(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                   DEFAULT_PITCH | FF_SWISS, "MS Gothic");
-        g_font_small = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
-                                   DEFAULT_PITCH | FF_SWISS, "MS Gothic");
+    if (!g_font_header) {
+        g_font_header = CreateFontA(-20, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                    DEFAULT_PITCH | FF_SWISS, "Arial");
+        g_font_tab    = CreateFontA(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                    DEFAULT_PITCH | FF_SWISS, "Arial");
+        g_font_ui     = CreateFontA(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                    DEFAULT_PITCH | FF_SWISS, "Arial");
+        g_font_ui_sm  = CreateFontA(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                    DEFAULT_PITCH | FF_SWISS, "Arial");
+        g_font_small  = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                    DEFAULT_PITCH | FF_SWISS, "Arial");
     }
 }
 
@@ -1984,6 +2060,70 @@ static void draw_text_rect(HDC dc, HFONT font, COLORREF col, int x1, int y1, int
     SelectObject(dc, old);
 }
 
+static void fill_diamond(HDC dc, int cx, int cy, int r, COLORREF col) {
+    HBRUSH br = CreateSolidBrush(col);
+    for (int dy = -r; dy <= r; dy++) {
+        int span = r - (dy < 0 ? -dy : dy);
+        RECT rc = { cx - span, cy + dy, cx + span + 1, cy + dy + 1 };
+        FillRect(dc, &rc, br);
+    }
+    DeleteObject(br);
+}
+
+/* Native MGQ glowing crimson diamond cursor (matches system/config_cursor1.jpg) */
+static void draw_mgq_diamond(HDC dc, int cx, int cy, int r) {
+    fill_diamond(dc, cx, cy, r + 1, RGB(150, 14, 20));
+    fill_diamond(dc, cx, cy, r,     MGQ_RED);
+    if (r >= 3) fill_diamond(dc, cx, cy, r - 2, RGB(255, 118, 96));
+    if (r >= 4) fill_diamond(dc, cx, cy, 1,     RGB(255, 228, 214));
+}
+
+/* Native MGQ tick-marked slider bar (matches system/configback.jpg & config_bar.jpg) */
+static void draw_mgq_slider(HDC dc, int x1, int x2, int cy, int pct, int ticks) {
+    int base_y = cy + 6;
+    fill_solid_rect(dc, x1, base_y, x2 + 2, base_y + 2, RGB(236, 236, 236));
+    if (ticks < 2) ticks = 2;
+    for (int i = 0; i < ticks; i++) {
+        int tx = x1 + ((x2 - x1) * i) / (ticks - 1);
+        int th = (i == 0 || i == ticks - 1 || i == ticks / 2) ? 10 : 8;
+        fill_solid_rect(dc, tx, base_y - th, tx + 2, base_y, RGB(236, 236, 236));
+    }
+    int kx = x1 + ((x2 - x1) * clamp_i(pct, 0, 100)) / 100;
+    draw_mgq_diamond(dc, kx, cy - 1, 5);
+}
+
+/* Unified native MGQ header tab strip (shared identically by *config and all patch tabs) */
+static void draw_mgq_tab_bar(HDC dc, BOOL include_game_tab, int active_idx, int hover_idx) {
+    static const char *const TABS_6[OPT_TAB_COUNT + 1] = { "Game", "Graphics", "Audio", "Keys", "Gamepad", "Gameplay" };
+    static const char *const TABS_5[OPT_TAB_COUNT]     = { "Graphics", "Audio", "Keys", "Gamepad", "Gameplay" };
+    int count = include_game_tab ? (OPT_TAB_COUNT + 1) : OPT_TAB_COUNT;
+    int first_x1 = 0, last_x2 = 0;
+    get_tab_rect(include_game_tab, 0, &first_x1, NULL, NULL, NULL);
+    get_tab_rect(include_game_tab, count - 1, NULL, NULL, &last_x2, NULL);
+
+    /* Cleanly mask the y=29 red header rule (and configback.jpg center lines) behind the tab strip */
+    fill_solid_rect(dc, first_x1 - 6, 12, last_x2 + 6, 46, RGB(0, 0, 0));
+
+    for (int t = 0; t < count; t++) {
+        int tx1, ty1, tx2, ty2;
+        get_tab_rect(include_game_tab, t, &tx1, &ty1, &tx2, &ty2);
+        BOOL active = (t == active_idx);
+        BOOL hovered = (!active && t == hover_idx);
+        const char *name = include_game_tab ? TABS_6[t] : TABS_5[t];
+
+        fill_solid_rect(dc, tx1, ty1, tx2, ty2,
+                        active ? MGQ_RED_TINT : (hovered ? MGQ_TAB_HOVER_BG : RGB(0, 0, 0)));
+        draw_box_border(dc, tx1, ty1, tx2, ty2,
+                        active ? MGQ_RED : (hovered ? RGB(190, 26, 34) : MGQ_RED_MUTED));
+        if (active) {
+            fill_solid_rect(dc, tx1, ty2 - 2, tx2, ty2, MGQ_RED);
+        }
+        draw_text_rect(dc, active ? g_font_tab : g_font_ui_sm,
+                       active ? RGB(255, 255, 255) : (hovered ? MGQ_RED_HOVER : RGB(196, 196, 196)),
+                       tx1, ty1, tx2, ty2 - (active ? 1 : 0), name, DT_CENTER);
+    }
+}
+
 static void get_row_info(int tab, int row, char *label, int lcap, char *val, int vcap, int *is_slider, int *slider_pct, char *help, int hcap) {
     *is_slider = 0;
     *slider_pct = 0;
@@ -1999,7 +2139,13 @@ static void get_row_info(int tab, int row, char *label, int lcap, char *val, int
                 break;
             case 1:
                 str_copy(label, lcap, "Resolution");
-                str_copy(val, vcap, RESOLUTIONS[clamp_i(g_opt.resolution, 0, NUM_RESOLUTIONS - 1)].label);
+                if (g_opt.display_mode == 0 && g_opt.window_w && g_opt.window_h) {
+                    char h[12];
+                    int_to_str(g_opt.window_w, val, vcap);
+                    int_to_str(g_opt.window_h, h, sizeof(h));
+                    str_cat(val, vcap, " x ");
+                    str_cat(val, vcap, h);
+                } else str_copy(val, vcap, RESOLUTIONS[clamp_i(g_opt.resolution, 0, NUM_RESOLUTIONS - 1)].label);
                 str_copy(help, hcap, "Window resolution for Windowed & Borderless modes (auto-clamped).");
                 break;
             case 2:
@@ -2015,7 +2161,7 @@ static void get_row_info(int tab, int row, char *label, int lcap, char *val, int
             case 4:
                 str_copy(label, lcap, "Resizable Window");
                 str_copy(val, vcap, g_opt.resizable_window ? "On" : "Off");
-                str_copy(help, hcap, "Allow dragging window edges and clicking Maximize in Windowed mode.");
+                str_copy(help, hcap, "Drag edges to resize. The last window size is saved automatically.");
                 break;
             case 5:
                 str_copy(label, lcap, "Always on Top");
@@ -2034,7 +2180,7 @@ static void get_row_info(int tab, int row, char *label, int lcap, char *val, int
             case 7:
                 str_copy(label, lcap, "OLED Mode");
                 str_copy(val, vcap, g_opt.oled_mode ? "On" : "Off");
-                str_copy(help, hcap, "Turn near-black scene pixels true black. Menu colors stay unchanged.");
+                str_copy(help, hcap, "Deepen dark scene backgrounds. Keep dialogue and menu colors.");
                 break;
             case 8:
                 str_copy(label, lcap, "FPS Counter");
@@ -2130,141 +2276,152 @@ static BOOL row_applicable(int tab, int row) {
 }
 
 static void render_options_overlay(HDC dc) {
-    /* Dim underlying 800x600 game image by 55% for a crisp translucent backdrop */
-    if (g_comp_bits) {
-        int total = GAME_W * GAME_H;
-        for (int i = 0; i < total; i++) {
-            uint32_t px = g_comp_bits[i];
-            uint32_t r = ((px >> 16) & 0xFFu) * 45u / 100u;
-            uint32_t g = ((px >>  8) & 0xFFu) * 45u / 100u;
-            uint32_t b = ( px        & 0xFFu) * 45u / 100u;
-            g_comp_bits[i] = (r << 16) | (g << 8) | b;
+    /* Native MGQ Configure canvas: solid pure black when integrated with *config
+     * (pixel-identical to configback.jpg), or dimmed translucent veil when summoned
+     * mid-game via F10 / LB+RB (matching MGQ's system_bg.jpg + system_barx_u/d.jpg). */
+    if (g_menu_from_config) {
+        fill_solid_rect(dc, 0, 0, GAME_W, GAME_H, RGB(0, 0, 0));
+    } else {
+        if (g_comp_bits) {
+            int total = GAME_W * GAME_H;
+            for (int i = 0; i < total; i++) {
+                uint32_t px = g_comp_bits[i];
+                uint32_t r = ((px >> 16) & 0xFFu) * 12u / 100u;
+                uint32_t g = ((px >>  8) & 0xFFu) * 12u / 100u;
+                uint32_t b = ( px        & 0xFFu) * 12u / 100u;
+                g_comp_bits[i] = (r << 16) | (g << 8) | b;
+            }
         }
+        fill_solid_rect(dc, 0, 0, GAME_W, 49, RGB(0, 0, 0));
+        fill_solid_rect(dc, 0, 549, GAME_W, GAME_H, RGB(0, 0, 0));
+        fill_solid_rect(dc, 0, 0, 10, GAME_H, RGB(0, 0, 0));
+        fill_solid_rect(dc, 790, 0, GAME_W, GAME_H, RGB(0, 0, 0));
+        fill_solid_rect(dc, 11, 493, 789, 549, RGB(0, 0, 0));
     }
 
-    /* Main panel background + gold double border */
-    COLORREF panel_bg  = RGB(18, 22, 38);
-    COLORREF alt_bg    = RGB(22, 27, 46);
-    COLORREF footer_bg = RGB(12, 16, 30);
-    fill_solid_rect(dc, OPT_PX1, OPT_PY1, OPT_PX2, OPT_PY2, panel_bg);
-    draw_box_border(dc, OPT_PX1, OPT_PY1, OPT_PX2, OPT_PY2, RGB(212, 178, 96));
-    draw_box_border(dc, OPT_PX1 + 2, OPT_PY1 + 2, OPT_PX2 - 2, OPT_PY2 - 2, RGB(88, 76, 48));
+    /* Exact MGQ crimson structural gridlines (pixel-locked to system/configback.jpg) */
+    fill_solid_rect(dc, 10, 0, 11, GAME_H, MGQ_RED);
+    fill_solid_rect(dc, 789, 0, 790, GAME_H, MGQ_RED);
+    fill_solid_rect(dc, 0, 29, GAME_W, 30, MGQ_RED);
+    fill_solid_rect(dc, 0, 49, GAME_W, 50, MGQ_RED);
+    fill_solid_rect(dc, 10, 492, 790, 493, MGQ_RED);
+    fill_solid_rect(dc, 0, 549, GAME_W, 550, MGQ_RED);
+    fill_solid_rect(dc, 0, 569, GAME_W, 570, MGQ_RED);
 
-    /* Category tabs */
-    static const char *const TABS[OPT_TAB_COUNT] = { "Graphics", "Audio", "Keys", "Gamepad", "Gameplay" };
-    int tab_w = (OPT_PX2 - OPT_PX1 - 24) / OPT_TAB_COUNT;
-    for (int t = 0; t < OPT_TAB_COUNT; t++) {
-        int tx1 = OPT_PX1 + 12 + t * tab_w;
-        int tx2 = tx1 + tab_w - 6;
-        BOOL active = (t == g_menu_tab);
-        fill_solid_rect(dc, tx1, OPT_TAB_Y1, tx2, OPT_TAB_Y2, active ? RGB(44, 62, 108) : RGB(24, 30, 50));
-        draw_box_border(dc, tx1, OPT_TAB_Y1, tx2, OPT_TAB_Y2, active ? RGB(230, 198, 114) : RGB(70, 82, 116));
-        draw_text_rect(dc, g_font_title, active ? RGB(255, 244, 196) : RGB(180, 192, 220),
-                       tx1, OPT_TAB_Y1, tx2, OPT_TAB_Y2, TABS[t], DT_CENTER);
-    }
+    /* Top-left "Configure" title (pixel-aligned with system/m_title_config.jpg at 20,20, width 140) */
+    fill_solid_rect(dc, 18, 16, 160, 42, RGB(0, 0, 0));
+    draw_text_rect(dc, g_font_header, RGB(255, 255, 255), 22, 19, 158, 41, "Configure", DT_LEFT);
+
+    /* Native header tab strip */
+    draw_mgq_tab_bar(dc, g_menu_from_config,
+                     g_menu_from_config ? (g_menu_tab + 1) : g_menu_tab,
+                     g_hover_tab);
 
     /* Rows */
+    int list_y1 = 64, row_h = 44;
+    get_list_geom(g_menu_tab, &list_y1, &row_h);
+    HFONT row_font = (row_h <= 36) ? g_font_ui_sm : g_font_ui;
     int n = tab_row_count(g_menu_tab);
     char label[64], val[64], help[128], cur_help[128];
     cur_help[0] = 0;
 
     for (int r = 0; r < n; r++) {
-        int ry1 = OPT_LIST_Y1 + r * OPT_ROW_H;
-        int ry2 = ry1 + OPT_ROW_H - 2;
+        int ry1 = list_y1 + r * row_h;
+        int ry2 = ry1 + row_h - 4;
+        int rcy = (ry1 + ry2) / 2;
         int is_slider = 0, slider_pct = 0;
         get_row_info(g_menu_tab, r, label, sizeof(label), val, sizeof(val), &is_slider, &slider_pct, help, sizeof(help));
         BOOL sel = (r == g_menu_row);
         if (sel) str_copy(cur_help, sizeof(cur_help), help);
 
         if (sel) {
-            fill_solid_rect(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, RGB(40, 56, 98));
-            draw_box_border(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, RGB(140, 180, 245));
-        } else if ((r & 1) == 1) {
-            fill_solid_rect(dc, OPT_PX1 + 14, ry1, OPT_PX2 - 14, ry2, alt_bg);
+            fill_solid_rect(dc, CFG_ROW_X1, ry1, CFG_ROW_X2, ry2, MGQ_RED_TINT);
+            draw_box_border(dc, CFG_ROW_X1, ry1, CFG_ROW_X2, ry2, MGQ_RED);
+            draw_mgq_diamond(dc, CFG_ROW_X1 + 16, rcy, 4);
+        } else if (r < n - 1) {
+            fill_solid_rect(dc, CFG_ROW_X1 + 8, ry2 + 1, CFG_ROW_X2 - 8, ry2 + 2, MGQ_RED_ROW_SEP);
         }
 
         BOOL is_action = (g_menu_tab == 2 && r == ACT_COUNT) ||
                          (g_menu_tab == 3 && r == PACT_COUNT + 1) ||
                          (g_menu_tab == 4 && r == 3);
         if (is_action) {
-            draw_text_rect(dc, g_font_title, RGB(246, 206, 98), OPT_PX1 + 24, ry1, OPT_PX2 - 24, ry2, label, DT_CENTER);
+            draw_text_rect(dc, sel ? g_font_tab : row_font,
+                           sel ? MGQ_RED_HOVER : RGB(214, 176, 176),
+                           CFG_ROW_X1 + 16, ry1, CFG_ROW_X2 - 16, ry2, label, DT_CENTER);
             continue;
         }
 
         BOOL app = row_applicable(g_menu_tab, r);
-        COLORREF lbl_col = app ? (sel ? RGB(255, 255, 255) : RGB(224, 230, 244))
-                               : (sel ? RGB(150, 160, 184) : RGB(118, 128, 152));
-        COLORREF val_col = app ? RGB(142, 224, 255) : RGB(114, 138, 162);
+        COLORREF lbl_col = app ? (sel ? RGB(255, 255, 255) : RGB(228, 228, 228))
+                               : (sel ? RGB(144, 144, 144) : RGB(104, 104, 104));
+        COLORREF val_col = app ? (sel ? RGB(255, 255, 255) : RGB(224, 224, 224))
+                               : (sel ? RGB(144, 144, 144) : RGB(104, 104, 104));
 
-        draw_text_rect(dc, g_font_ui, lbl_col,
-                       OPT_PX1 + 26, ry1, OPT_PX1 + 340, ry2, label, DT_LEFT);
+        draw_text_rect(dc, row_font, lbl_col,
+                       CFG_ROW_X1 + 32, ry1, 396, ry2, label, DT_LEFT);
 
         if (is_slider) {
-            int gx1 = OPT_PX1 + 356;
-            int gx2 = OPT_PX2 - 96;
-            int gy1 = ry1 + 10;
-            int gy2 = ry2 - 8;
-            fill_solid_rect(dc, gx1, gy1, gx2, gy2, RGB(34, 42, 68));
-            int fw = ((gx2 - gx1) * clamp_i(slider_pct, 0, 100)) / 100;
-            if (fw > 0) fill_solid_rect(dc, gx1, gy1, gx1 + fw, gy2, RGB(64, 214, 128));
-            draw_box_border(dc, gx1, gy1, gx2, gy2, RGB(96, 118, 160));
-            draw_text_rect(dc, g_font_ui, val_col, gx2 + 8, ry1, OPT_PX2 - 24, ry2, val, DT_RIGHT);
-        } else if (g_menu_tab == 2) {
-            char kb[80];
-            kb[0] = 0; str_cat(kb, sizeof(kb), "[ "); str_cat(kb, sizeof(kb), val); str_cat(kb, sizeof(kb), " ]");
-            draw_text_rect(dc, g_font_ui, RGB(250, 214, 110), OPT_PX1 + 356, ry1, OPT_PX2 - 24, ry2, kb, DT_RIGHT);
-        } else if (g_menu_tab == 3 && r >= 1 && r <= PACT_COUNT) {
-            char pb[80];
-            pb[0] = 0; str_cat(pb, sizeof(pb), "[ "); str_cat(pb, sizeof(pb), val); str_cat(pb, sizeof(pb), " ]");
-            draw_text_rect(dc, g_font_ui, RGB(126, 232, 255), OPT_PX1 + 356, ry1, OPT_PX2 - 24, ry2, pb, DT_RIGHT);
+            int ticks = (g_menu_tab == 0) ? 9 : 11;
+            draw_mgq_slider(dc, CFG_SLIDER_X1, CFG_SLIDER_X2, rcy, slider_pct, ticks);
+            draw_text_rect(dc, row_font, val_col, CFG_SLIDER_X2 + 12, ry1, CFG_CHOICE_X2, ry2, val, DT_RIGHT);
+        } else if (g_menu_tab == 2 || (g_menu_tab == 3 && r >= 1 && r <= PACT_COUNT)) {
+            int kx1 = 584, kx2 = CFG_CHOICE_X2;
+            int ky1 = ry1 + 3, ky2 = ry2 - 3;
+            fill_solid_rect(dc, kx1, ky1, kx2, ky2, RGB(0, 0, 0));
+            draw_box_border(dc, kx1, ky1, kx2, ky2, sel ? MGQ_RED : MGQ_RED_DIM);
+            draw_text_rect(dc, g_font_ui_sm, sel ? RGB(255, 255, 255) : RGB(224, 224, 224),
+                           kx1 + 4, ky1, kx2 - 4, ky2, val, DT_CENTER);
         } else {
-            char disp[80];
-            disp[0] = 0; str_cat(disp, sizeof(disp), "< "); str_cat(disp, sizeof(disp), val); str_cat(disp, sizeof(disp), " >");
-            draw_text_rect(dc, g_font_ui, val_col, OPT_PX1 + 356, ry1, OPT_PX2 - 24, ry2, disp, DT_RIGHT);
+            COLORREF arr_col = app ? (sel ? MGQ_RED : RGB(156, 42, 48)) : RGB(78, 26, 28);
+            draw_text_rect(dc, row_font, arr_col, CFG_CHOICE_X1, ry1, CFG_CHOICE_X1 + 26, ry2, "<", DT_CENTER);
+            draw_text_rect(dc, row_font, val_col, CFG_CHOICE_X1 + 26, ry1, CFG_CHOICE_X2 - 26, ry2, val, DT_CENTER);
+            draw_text_rect(dc, row_font, arr_col, CFG_CHOICE_X2 - 26, ry1, CFG_CHOICE_X2, ry2, ">", DT_CENTER);
         }
     }
 
-    /* Footer help bar + Close button */
-    int fy1 = OPT_PY2 - 58;
-    fill_solid_rect(dc, OPT_PX1 + 12, fy1, OPT_PX2 - 12, OPT_PY2 - 12, footer_bg);
-    draw_box_border(dc, OPT_PX1 + 12, fy1, OPT_PX2 - 12, OPT_PY2 - 12, RGB(70, 82, 116));
-    draw_text_rect(dc, g_font_small, RGB(224, 232, 248), OPT_PX1 + 22, fy1 + 2, OPT_PX2 - 110, fy1 + 24, cur_help, DT_LEFT | DT_END_ELLIPSIS);
+    /* Native MGQ footnote cell (y=493..548, echoes * Wait / Full note in configback.jpg) */
     {
-        char opt_key[16], footer[128];
+        char note[144];
+        str_copy(note, sizeof(note), "* ");
+        str_cat(note, sizeof(note), cur_help);
+        draw_text_rect(dc, g_font_small, RGB(232, 232, 232),
+                       26, 498, 684, 524, note, DT_LEFT | DT_END_ELLIPSIS);
+        char opt_key[16], hint[144];
         vk_to_name(g_opt.keys[ACT_OPTIONS], opt_key, sizeof(opt_key));
         BOOL rebind_tab = (g_menu_tab == 2) || (g_menu_tab == 3 && g_menu_row >= 1 && g_menu_row <= PACT_COUNT);
-        str_copy(footer, sizeof(footer),
-                 rebind_tab ? "Enter/Click: Rebind | Q/W or LB/RB: Tab | Esc/"
-                            : "Left/Right: Adjust | Q/W or LB/RB: Tab | Esc/");
-        str_cat(footer, sizeof(footer), opt_key);
-        str_cat(footer, sizeof(footer), ": Save & Close");
-        draw_text_rect(dc, g_font_small, RGB(148, 164, 198), OPT_PX1 + 22, fy1 + 22, OPT_PX2 - 110, OPT_PY2 - 14,
-                       footer, DT_LEFT | DT_END_ELLIPSIS);
+        str_copy(hint, sizeof(hint),
+                 rebind_tab ? "Enter / Click : Rebind    |    Q / W or LB / RB : Switch Tab    |    Esc / Right-Click : Return"
+                            : "Left / Right : Adjust    |    Q / W or LB / RB : Switch Tab    |    Esc / Right-Click : Return");
+        draw_text_rect(dc, g_font_small, RGB(144, 144, 144),
+                       26, 522, 774, 544, hint, DT_LEFT | DT_END_ELLIPSIS);
     }
 
-    /* Close button */
-    int cx1 = OPT_PX2 - 98, cy1 = fy1 + 8, cx2 = OPT_PX2 - 20, cy2 = OPT_PY2 - 20;
-    fill_solid_rect(dc, cx1, cy1, cx2, cy2, RGB(64, 42, 54));
-    draw_box_border(dc, cx1, cy1, cx2, cy2, RGB(212, 178, 96));
-    draw_text_rect(dc, g_font_ui, RGB(255, 240, 220), cx1, cy1, cx2, cy2, "Close", DT_CENTER);
+    /* Bottom-left "Return" button (pixel-aligned with system/return.bmp at 20,560, width 140) */
+    fill_solid_rect(dc, 18, 558, 160, 582, RGB(0, 0, 0));
+    draw_text_rect(dc, g_font_header, g_hover_return ? RGB(255, 255, 255) : RGB(240, 240, 240),
+                   22, 559, 158, 581, "Return", DT_LEFT);
+    if (g_hover_return) {
+        fill_solid_rect(dc, 20, 579, 158, 581, MGQ_RED);
+    }
 
-    /* Key-capture or Controller-capture modal overlay */
+    /* Key-capture or Controller-capture modal overlay (native black + crimson border) */
     BOOL cap_key = (InterlockedCompareExchange(&g_capturing_key, 0, 0) != 0);
     BOOL cap_pad = (InterlockedCompareExchange(&g_capturing_pad, 0, 0) != 0);
     if (cap_key || cap_pad) {
         int mx1 = 165, my1 = 225, mx2 = 635, my2 = 365;
-        fill_solid_rect(dc, mx1, my1, mx2, my2, RGB(14, 18, 34));
-        draw_box_border(dc, mx1, my1, mx2, my2, cap_pad ? RGB(126, 220, 255) : RGB(236, 200, 108));
-        draw_box_border(dc, mx1 + 2, my1 + 2, mx2 - 2, my2 - 2, RGB(104, 134, 196));
+        fill_solid_rect(dc, mx1, my1, mx2, my2, RGB(0, 0, 0));
+        draw_box_border(dc, mx1, my1, mx2, my2, MGQ_RED);
+        draw_box_border(dc, mx1 + 3, my1 + 3, mx2 - 3, my2 - 3, MGQ_RED_DIM);
         char hdr[96], hint[64], sb[12];
         if (cap_pad) {
-            str_copy(hdr, sizeof(hdr), "Rebind Pad: ");
+            str_copy(hdr, sizeof(hdr), "Rebind Gamepad : ");
             str_cat(hdr, sizeof(hdr), PAD_ACT_NAMES[clamp_i(g_capture_pad_act, 0, PACT_COUNT - 1)]);
         } else {
-            str_copy(hdr, sizeof(hdr), "Rebind Key: ");
+            str_copy(hdr, sizeof(hdr), "Rebind Key : ");
             str_cat(hdr, sizeof(hdr), ACTION_NAMES[clamp_i(g_capture_act, 0, ACT_COUNT - 1)]);
         }
-        draw_text_rect(dc, g_font_title, cap_pad ? RGB(130, 232, 255) : RGB(250, 214, 110),
+        draw_text_rect(dc, g_font_tab, MGQ_RED_HOVER,
                        mx1 + 16, my1 + 18, mx2 - 16, my1 + 48, hdr, DT_CENTER);
         draw_text_rect(dc, g_font_ui, RGB(255, 255, 255), mx1 + 16, my1 + 58, mx2 - 16, my1 + 88,
                        cap_pad ? "Press any controller button..." : "Press any new key...", DT_CENTER);
@@ -2275,43 +2432,67 @@ static void render_options_overlay(HDC dc) {
         str_copy(hint, sizeof(hint), (!cap_pad && g_capture_act == ACT_CANCEL) ? "Wait " : "Press Esc or wait ");
         str_cat(hint, sizeof(hint), sb);
         str_cat(hint, sizeof(hint), "s to cancel");
-        draw_text_rect(dc, g_font_small, RGB(164, 178, 208), mx1 + 16, my1 + 98, mx2 - 16, my1 + 124, hint, DT_CENTER);
+        draw_text_rect(dc, g_font_small, RGB(156, 156, 156), mx1 + 16, my1 + 98, mx2 - 16, my1 + 124, hint, DT_CENTER);
     }
 }
 
+/* NScripter gives us a composited image, not separate scenery and UI
+ * layers. Limit OLED to neutral, near-black spans touching the frame edge.
+ * Never cross the native dialogue panel, even while its buttons fade in. */
+static BOOL oled_background(uint32_t pixel) {
+    unsigned r = (pixel >> 16) & 255u, g = (pixel >> 8) & 255u, b = pixel & 255u;
+    if (r > 12 || g > 12 || b > 12) return FALSE;
+    unsigned hi = r > g ? r : g, lo = r < g ? r : g;
+    if (b > hi) hi = b;
+    if (b < lo) lo = b;
+    return hi - lo <= 2;
+}
+
+static void oled_row(uint32_t *row, const uint32_t *scene, int y, BOOL text_wait) {
+    int margin = GAME_W;
+    if (y >= 370) margin = 25; /* window1/2/3 sprites */
+    else if (text_wait && y >= 50) margin = 25; /* large text and game over */
+    int left = 0, right = GAME_W;
+    while (left < margin && oled_background(scene[left])) ++left;
+    while (right > GAME_W - margin && right > left && oled_background(scene[right-1])) --right;
+    if (left >= 8) for (int x = 0; x < left; ++x) row[x] = 0;
+    if (GAME_W - right >= 8) for (int x = right; x < GAME_W; ++x) row[x] = 0;
+}
+
 static void apply_brightness_to_comp(void) {
-    if (!g_comp_bits || (g_opt.brightness == 0 && !g_opt.oled_mode)) return;
-    int total = GAME_W * GAME_H;
+    if (!g_comp_bits) return;
     int b = g_opt.brightness;
-    int oled = g_opt.oled_mode;
-    if (b < 0) {
-        int scale = 100 + b; /* 60..90 */
-        for (int i = 0; i < total; i++) {
-            uint32_t px = g_comp_bits[i];
-            uint32_t r  = ((px >> 16) & 0xFFu) * (uint32_t)scale / 100u;
-            uint32_t g  = ((px >>  8) & 0xFFu) * (uint32_t)scale / 100u;
-            uint32_t bl = ( px        & 0xFFu) * (uint32_t)scale / 100u;
-            if (oled && r <= 12u && g <= 12u && bl <= 12u) { g_comp_bits[i] = 0; continue; }
-            g_comp_bits[i] = (r << 16) | (g << 8) | bl;
+    BOOL text_wait = *NS_IN_TEXTWAIT != 0;
+    BOOL oled = g_opt.oled_mode && !g_on_config_screen;
+    /* Dialogue mini-buttons occupy the bottom strip. Other buttons signal
+     * native menus, choices and confirmation windows. */
+    int count = *NS_BTN_COUNT_PTR;
+    if (count < 0 || count > 256) oled = FALSE;
+    BOOL mini_buttons = FALSE;
+    for (int k = 0; oled && k < count; ++k) {
+        int id = NS_BTN_ID_ARR[k];
+        if (NS_BTN_Y1_ARR[k] < 370 || id >= 100) oled = FALSE;
+        if (id >= 2 && id <= 7) mini_buttons = TRUE;
+    }
+    if (!oled && !b) return;
+    int add = b * 180 / 100;
+    for (int i = 0; b && i < GAME_W * GAME_H; ++i) {
+        uint32_t px = g_comp_bits[i];
+        int r = (px >> 16) & 255, g = (px >> 8) & 255, blue = px & 255;
+        if (b < 0) {
+            r = r * (100 + b) / 100;
+            g = g * (100 + b) / 100;
+            blue = blue * (100 + b) / 100;
+        } else {
+            r = clamp_i(r + add, 0, 255);
+            g = clamp_i(g + add, 0, 255);
+            blue = clamp_i(blue + add, 0, 255);
         }
-    } else if (b > 0) {
-        int add = (b * 180) / 100;
-        for (int i = 0; i < total; i++) {
-            uint32_t px = g_comp_bits[i];
-            uint32_t r0 = (px >> 16) & 0xFFu, g0 = (px >> 8) & 0xFFu, b0 = px & 0xFFu;
-            if (oled && r0 <= 12u && g0 <= 12u && b0 <= 12u) { g_comp_bits[i] = 0; continue; }
-            int r  = (int)r0 + add; if (r  > 255) r  = 255;
-            int g  = (int)g0 + add; if (g  > 255) g  = 255;
-            int bl = (int)b0 + add; if (bl > 255) bl = 255;
-            g_comp_bits[i] = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)bl;
-        }
-    } else if (oled) {
-        for (int i = 0; i < total; i++) {
-            uint32_t px = g_comp_bits[i];
-            if (((px >> 16) & 0xFFu) <= 12u && ((px >> 8) & 0xFFu) <= 12u && (px & 0xFFu) <= 12u) {
-                g_comp_bits[i] = 0;
-            }
-        }
+        g_comp_bits[i] = (r << 16) | (g << 8) | blue;
+    }
+    if (oled && g_frame_bits) {
+        for (int y = 0; y < GAME_H; ++y)
+            oled_row(g_comp_bits + y * GAME_W, g_frame_bits + y * GAME_W, y, text_wait && !mini_buttons);
     }
 }
 
@@ -2340,6 +2521,7 @@ static void present_to_window(HWND hwnd, HDC target_dc) {
     }
 
     g_on_config_screen = check_on_config_screen();
+    InterlockedExchange(&g_on_config_atomic, g_on_config_screen ? 1 : 0);
     BOOL menu_open = (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0);
     BOOL need_compose = menu_open || g_opt.brightness != 0 || g_opt.oled_mode || g_opt.show_fps || g_on_config_screen;
 
@@ -2349,16 +2531,9 @@ static void present_to_window(HWND hwnd, HDC target_dc) {
         GdiFlush();
         if (g_opt.brightness != 0 || g_opt.oled_mode) apply_brightness_to_comp();
         if (g_on_config_screen && !menu_open) {
-            char pill[32], kn[16];
-            vk_to_name(g_opt.keys[ACT_OPTIONS], kn, sizeof(kn));
-            str_copy(pill, sizeof(pill), "Options (");
-            str_cat(pill, sizeof(pill), kn);
-            str_cat(pill, sizeof(pill), ")");
-            fill_solid_rect(g_comp_dc, CFG_OPT_X1, CFG_OPT_Y1, CFG_OPT_X2, CFG_OPT_Y2,
-                            g_hover_cfg_btn ? RGB(54, 78, 128) : RGB(24, 34, 62));
-            draw_box_border(g_comp_dc, CFG_OPT_X1, CFG_OPT_Y1, CFG_OPT_X2, CFG_OPT_Y2, RGB(224, 190, 108));
-            draw_text_rect(g_comp_dc, g_font_ui, RGB(255, 246, 212),
-                           CFG_OPT_X1, CFG_OPT_Y1, CFG_OPT_X2, CFG_OPT_Y2, pill, DT_CENTER);
+            draw_mgq_tab_bar(g_comp_dc, TRUE, 0, g_hover_tab);
+            draw_text_rect(g_comp_dc, g_font_small, RGB(136, 136, 136),
+                           420, 573, 778, 595, "Q / W or LB / RB : Switch Tab", DT_RIGHT);
         }
         if (menu_open) render_options_overlay(g_comp_dc);
         if (g_opt.show_fps) {
@@ -2366,9 +2541,14 @@ static void present_to_window(HWND hwnd, HDC target_dc) {
             str_copy(fb, sizeof(fb), "FPS: ");
             int_to_str(g_fps_value, nb, sizeof(nb));
             str_cat(fb, sizeof(fb), nb);
-            fill_solid_rect(g_comp_dc, GAME_W - 84, 4, GAME_W - 4, 24, RGB(10, 12, 20));
-            draw_text_rect(g_comp_dc, g_font_small, RGB(236, 246, 255),
-                           GAME_W - 84, 4, GAME_W - 4, 24, fb, DT_CENTER);
+            int fx1 = (menu_open || g_on_config_screen) ? (GAME_W - 96) : (GAME_W - 84);
+            int fy1 = (menu_open || g_on_config_screen) ? 500 : 6;
+            int fx2 = (menu_open || g_on_config_screen) ? (GAME_W - 22) : (GAME_W - 6);
+            int fy2 = fy1 + 20;
+            fill_solid_rect(g_comp_dc, fx1, fy1, fx2, fy2, RGB(0, 0, 0));
+            draw_box_border(g_comp_dc, fx1, fy1, fx2, fy2, MGQ_RED);
+            draw_text_rect(g_comp_dc, g_font_small, RGB(240, 240, 240),
+                           fx1, fy1, fx2, fy2, fb, DT_CENTER);
         }
         src_dc = g_comp_dc;
     }
@@ -2379,8 +2559,8 @@ static void present_to_window(HWND hwnd, HDC target_dc) {
     } else {
         const uint32_t *src_bits = (src_dc == g_comp_dc) ? g_comp_bits : g_frame_bits;
         GdiFlush();
-        if (!src_bits || !mgq_gpu_present(hwnd, src_bits, cw, ch, ox, oy, ow, oh, g_opt.scale_filter == 0)) {
-            if (g_bars_dirty) {
+        if (g_resize_pending || !src_bits || !mgq_gpu_present(hwnd, src_bits, cw, ch, ox, oy, ow, oh, g_opt.scale_filter == 0)) {
+            if (g_bars_dirty || g_resize_pending) {
                 if (ox > 0) PatBlt(hdc, 0, 0, ox, ch, BLACKNESS);
                 if (ox + ow < cw) PatBlt(hdc, ox + ow, 0, cw - (ox + ow), ch, BLACKNESS);
                 if (oy > 0) PatBlt(hdc, ox, 0, ow, oy, BLACKNESS);
@@ -2510,11 +2690,16 @@ static void adjust_option(HWND hwnd, int delta) {
     if (g_menu_tab == 0) {
         switch (g_menu_row) {
             case 0: g_opt.display_mode = (g_opt.display_mode + delta + NUM_DISPLAY_MODES) % NUM_DISPLAY_MODES; display_dirty = TRUE; break;
-            case 1: g_opt.resolution   = (g_opt.resolution   + delta + NUM_RESOLUTIONS)   % NUM_RESOLUTIONS;   display_dirty = TRUE; break;
+            case 1: g_opt.window_w = g_opt.window_h = 0;
+                    g_opt.resolution   = (g_opt.resolution   + delta + NUM_RESOLUTIONS)   % NUM_RESOLUTIONS;   display_dirty = TRUE; break;
             case 2: g_opt.aspect_mode  = g_opt.aspect_mode ? 0 : 1; g_bars_dirty = TRUE; break;
             case 3: g_opt.scale_filter = g_opt.scale_filter ? 0 : 1; break;
             case 4: g_opt.resizable_window = g_opt.resizable_window ? 0 : 1; display_dirty = TRUE; break;
-            case 5: g_opt.always_on_top    = g_opt.always_on_top ? 0 : 1;    display_dirty = TRUE; break;
+            case 5:
+                g_opt.always_on_top = !g_opt.always_on_top;
+                SetWindowPos(hwnd, g_opt.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
+                             0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                break;
             case 6: g_opt.brightness   = clamp_i(g_opt.brightness + delta * 10, -40, 40); break;
             case 7: g_opt.oled_mode    = g_opt.oled_mode ? 0 : 1; break;
             case 8: g_opt.show_fps     = g_opt.show_fps ? 0 : 1; break;
@@ -2614,25 +2799,48 @@ static void end_slider_drag(HWND hwnd) {
     }
 }
 
-static void close_options_menu(HWND hwnd) {
+static void close_options_menu(HWND hwnd, BOOL exit_config) {
+    BOOL was_from_config = g_menu_from_config;
     stop_all_capture(hwnd);
     end_slider_drag(hwnd);
+    g_menu_from_config = FALSE;
+    g_hover_tab = -1;
+    g_hover_return = FALSE;
     InterlockedExchange(&g_menu_open, 0);
     options_save();
     g_bars_dirty = TRUE;
     present_to_window(hwnd, NULL);
+    /* When returning from a unified Configure tab, exit NScripter's *config screen
+     * cleanly back to the Title Screen / In-Game Menu / Music Room. */
+    if (exit_config && was_from_config && check_on_config_screen()) {
+        LPARAM lpt = MAKELPARAM(400, 300);
+        PostMessageA(hwnd, WM_MGQ_RAW_MOUSE, WM_RBUTTONDOWN, lpt);
+        PostMessageA(hwnd, WM_MGQ_RAW_MOUSE, WM_RBUTTONUP,   lpt);
+    }
 }
 
-static void open_options_menu(HWND hwnd) {
+static void open_options_menu_tab(HWND hwnd, int tab, BOOL from_config) {
     stop_all_capture(hwnd);
     end_slider_drag(hwnd);
     POINT sp;
     PFN_GetCursorPos pGetCP = g_orig_getcursorpos ? g_orig_getcursorpos : GetCursorPos;
     if (pGetCP(&sp)) { g_last_hover_sx = sp.x; g_last_hover_sy = sp.y; }
+    g_menu_from_config = from_config;
+    g_hover_tab = -1;
+    g_hover_return = FALSE;
+    if (tab >= 0 && tab < OPT_TAB_COUNT) {
+        g_menu_tab = tab;
+        g_menu_row = 0;
+    }
     InterlockedExchange(&g_menu_open, 1);
     int n = tab_row_count(g_menu_tab);
     if (g_menu_row >= n) g_menu_row = 0;
     present_to_window(hwnd, NULL);
+}
+
+static void open_options_menu(HWND hwnd) {
+    BOOL on_cfg = check_on_config_screen();
+    open_options_menu_tab(hwnd, on_cfg ? 0 : g_menu_tab, on_cfg);
 }
 
 static void handle_menu_nav(HWND hwnd, int action) {
@@ -2663,14 +2871,22 @@ static void handle_menu_nav(HWND hwnd, int action) {
             activate_option(hwnd);
             break;
         case PM_CANCEL:
-            close_options_menu(hwnd);
+            close_options_menu(hwnd, TRUE);
             break;
         case PM_PREVTAB:
+            if (g_menu_from_config && g_menu_tab == 0) {
+                close_options_menu(hwnd, FALSE);
+                break;
+            }
             g_menu_tab = (g_menu_tab + OPT_TAB_COUNT - 1) % OPT_TAB_COUNT;
             g_menu_row = 0;
             present_to_window(hwnd, NULL);
             break;
         case PM_NEXTTAB:
+            if (g_menu_from_config && g_menu_tab == OPT_TAB_COUNT - 1) {
+                close_options_menu(hwnd, FALSE);
+                break;
+            }
             g_menu_tab = (g_menu_tab + 1) % OPT_TAB_COUNT;
             g_menu_row = 0;
             present_to_window(hwnd, NULL);
@@ -2714,7 +2930,7 @@ static BOOL trigger_mini_button_by_id(HWND hwnd, int target_id, BOOL require_sav
 
 static BOOL apply_slider_at_x(HWND hwnd, int gx) {
     if (!((g_menu_tab == 0 && g_menu_row == 6) || (g_menu_tab == 1 && g_menu_row <= 2))) return FALSE;
-    int gx1 = OPT_PX1 + 356, gx2 = OPT_PX2 - 96;
+    int gx1 = CFG_SLIDER_X1, gx2 = CFG_SLIDER_X2;
     int pct = clamp_i(((gx - gx1) * 100) / (gx2 - gx1), 0, 100);
     if (g_menu_tab == 0 && g_menu_row == 6) {
         int br = ((pct * 80) / 100) - 40;
@@ -2748,8 +2964,15 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == WM_MGQ_TOGGLE_MENU) {
-        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) close_options_menu(hwnd);
+        if (InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) close_options_menu(hwnd, TRUE);
         else open_options_menu(hwnd);
+        return 0;
+    }
+    if (msg == WM_MGQ_CONFIG_TAB) {
+        if (InterlockedCompareExchange(&g_menu_open, 0, 0) == 0 && check_on_config_screen()) {
+            int tab = ((int)wp < 0) ? (OPT_TAB_COUNT - 1) : 0;
+            open_options_menu_tab(hwnd, tab, TRUE);
+        }
         return 0;
     }
     if (msg == WM_MGQ_TOGGLE_FS) {
@@ -2796,7 +3019,8 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_MGQ_RAW_MOUSE) {
         UINT raw_msg = (UINT)wp;
-        WPARAM raw_wp = (raw_msg == WM_LBUTTONDOWN) ? MK_LBUTTON : 0;
+        WPARAM raw_wp = (raw_msg == WM_LBUTTONDOWN) ? MK_LBUTTON
+                      : (raw_msg == WM_RBUTTONDOWN) ? MK_RBUTTON : 0;
         return orig ? CallWindowProcA(orig, hwnd, raw_msg, raw_wp, lp) : 0;
     }
     if (msg == WM_MGQ_PAD_MENU) {
@@ -2834,39 +3058,73 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!g_native_fs) {
                 apply_display_mode(hwnd, TRUE);
             }
+            options_save();
             g_bars_dirty = TRUE;
             return res;
         }
     }
 
-    if (msg == WM_ERASEBKGND) {
-        RECT rc;
-        if (GetClientRect(hwnd, &rc)) {
-            FillRect((HDC)wp, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
-        }
+    if (msg == WM_ERASEBKGND && g_frame_dc) {
         g_bars_dirty = TRUE;
         return 1;
     }
-
+    if (msg == WM_GETMINMAXINFO && g_opt.display_mode == 0 && g_opt.resizable_window) {
+        RECT r = {0, 0, 400, 300};
+        AdjustWindowRectEx(&r, GetWindowLongA(hwnd, GWL_STYLE), GetMenu(hwnd) != NULL,
+                           GetWindowLongA(hwnd, GWL_EXSTYLE));
+        MINMAXINFO *info = (MINMAXINFO *)lp;
+        info->ptMinTrackSize.x = r.right - r.left;
+        info->ptMinTrackSize.y = r.bottom - r.top;
+        return 0;
+    }
+    if (msg == WM_WINDOWPOSCHANGING && g_opt.display_mode == 0 && g_opt.resizable_window) {
+        WINDOWPOS *pos = (WINDOWPOS *)lp;
+        if (!(pos->flags & SWP_NOSIZE)) pos->flags |= SWP_NOCOPYBITS;
+    }
+    if (msg == WM_ENTERSIZEMOVE) g_sizing = TRUE;
+    if (msg == WM_EXITSIZEMOVE) g_sizing = FALSE;
     if (msg == WM_SIZE) {
         g_bars_dirty = TRUE;
-        InvalidateRect(hwnd, NULL, FALSE);
-        return orig ? CallWindowProcA(orig, hwnd, msg, wp, lp) : DefWindowProcA(hwnd, msg, wp, lp);
+        if (wp == SIZE_MINIMIZED) g_save_size = FALSE;
+        if (wp != SIZE_MINIMIZED && g_frame_dc && !g_native_fs) {
+            /* During a drag, paint the cached frame directly. Reset the GPU
+             * backbuffer only once sizing settles, including WM-driven snaps. */
+            g_save_size = !g_applying_display && g_opt.display_mode == 0 &&
+                          g_opt.resizable_window && wp == SIZE_RESTORED;
+            g_resize_pending = SetTimer(hwnd, MGQ_RESIZE_TIMER_ID, 140, NULL) != 0;
+            mgq_gpu_hide();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+    }
+    if ((msg == WM_TIMER && wp == MGQ_RESIZE_TIMER_ID) ||
+        (msg == WM_EXITSIZEMOVE && g_resize_pending)) {
+        if (g_sizing) return 0;
+        KillTimer(hwnd, MGQ_RESIZE_TIMER_ID);
+        g_resize_pending = FALSE;
+        RECT rc;
+        if (g_save_size && !IsIconic(hwnd) && !IsZoomed(hwnd) &&
+            GetClientRect(hwnd, &rc) && rc.right >= 400 && rc.bottom >= 300 &&
+            (rc.right != g_opt.window_w || rc.bottom != g_opt.window_h)) {
+            g_opt.window_w = rc.right;
+            g_opt.window_h = rc.bottom;
+            options_save();
+        }
+        g_save_size = FALSE;
+        if (!IsIconic(hwnd)) present_to_window(hwnd, NULL);
+        if (msg == WM_TIMER) return 0;
     }
 
     if (msg == WM_PAINT) {
-        if (g_frame_dc) {
-            RECT rc;
-            BOOL scaled = (GetClientRect(hwnd, &rc) &&
-                           ((rc.right - rc.left) != GAME_W || (rc.bottom - rc.top) != GAME_H));
-            if (scaled || InterlockedCompareExchange(&g_menu_open, 0, 0) != 0) {
-                PAINTSTRUCT ps;
-                HDC hdc = BeginPaint(hwnd, &ps);
-                g_bars_dirty = TRUE;
-                present_to_window(hwnd, hdc);
-                EndPaint(hwnd, &ps);
-                return 0;
-            }
+        /* The engine updates its frame during WM_PAINT. Only use the cache
+         * during resize or while our overlay owns the window. */
+        if (g_frame_dc && (g_resize_pending || InterlockedCompareExchange(&g_menu_open, 0, 0))) {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            g_bars_dirty = TRUE;
+            present_to_window(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
         }
         g_bars_dirty = TRUE;
     }
@@ -2896,7 +3154,13 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int raw_x = (int)(short)LOWORD(lp);
         int raw_y = (int)(short)HIWORD(lp);
         int gx, gy;
-        client_to_game_xy(hwnd, raw_x, raw_y, &gx, &gy);
+        BOOL inside = client_to_game_xy(hwnd, raw_x, raw_y, &gx, &gy);
+        /* Letterbox bars should not advance dialogue or click edge buttons. */
+        if (!inside && !g_dragging_slider && msg != WM_MOUSEMOVE) {
+            if (msg == WM_LBUTTONUP) g_eat_lbuttonup = FALSE;
+            if (msg == WM_RBUTTONUP) g_eat_rbuttonup = FALSE;
+            return 0;
+        }
 
         if (msg == WM_MOUSEMOVE && InterlockedCompareExchange(&g_hide_cursor, 0, 0) != 0) {
             DWORD age = GetTickCount() - (DWORD)InterlockedCompareExchange(&g_synth_tick, 0, 0);
@@ -2926,6 +3190,11 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 end_slider_drag(hwnd);
+                int ht = hit_test_tab(g_menu_from_config, gx, gy);
+                BOOL hr = is_in_return_btn(gx, gy);
+                BOOL dirty = FALSE;
+                if (ht != g_hover_tab) { g_hover_tab = ht; dirty = TRUE; }
+                if (hr != g_hover_return) { g_hover_return = hr; dirty = TRUE; }
                 /* Only hover-select rows when the physical screen cursor actually moves,
                  * so resizing/re-centering the window under a stationary mouse doesn't steal keyboard focus. */
                 POINT sp;
@@ -2933,47 +3202,65 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (pGetCP(&sp) && (sp.x != g_last_hover_sx || sp.y != g_last_hover_sy)) {
                     g_last_hover_sx = sp.x;
                     g_last_hover_sy = sp.y;
+                    int list_y1 = 64, row_h = 44;
+                    get_list_geom(g_menu_tab, &list_y1, &row_h);
                     int n = tab_row_count(g_menu_tab);
-                    if (gx >= OPT_PX1 + 14 && gx <= OPT_PX2 - 14 && gy >= OPT_LIST_Y1 && gy < OPT_LIST_Y1 + n * OPT_ROW_H) {
-                        int nr = (gy - OPT_LIST_Y1) / OPT_ROW_H;
-                        if (nr != g_menu_row) { g_menu_row = nr; present_to_window(hwnd, NULL); }
+                    if (gx >= CFG_ROW_X1 && gx <= CFG_ROW_X2 && gy >= list_y1 && gy < list_y1 + n * row_h) {
+                        int nr = (gy - list_y1) / row_h;
+                        if (nr != g_menu_row) { g_menu_row = nr; dirty = TRUE; }
                     }
                 }
+                if (dirty) present_to_window(hwnd, NULL);
             } else if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) &&
                        !is_capturing_any()) {
-                /* Tab clicks */
-                int tab_w = (OPT_PX2 - OPT_PX1 - 24) / OPT_TAB_COUNT;
-                if (gy >= OPT_TAB_Y1 && gy <= OPT_TAB_Y2) {
-                    for (int t = 0; t < OPT_TAB_COUNT; t++) {
-                        int tx1 = OPT_PX1 + 12 + t * tab_w;
-                        int tx2 = tx1 + tab_w - 6;
-                        if (gx >= tx1 && gx <= tx2) {
-                            g_menu_tab = t; g_menu_row = 0;
+                /* Header tab clicks */
+                int ht = hit_test_tab(g_menu_from_config, gx, gy);
+                if (ht >= 0) {
+                    if (g_menu_from_config) {
+                        if (ht == 0) {
+                            g_eat_lbuttonup = TRUE;
+                            close_options_menu(hwnd, FALSE);
+                        } else {
+                            g_menu_tab = ht - 1;
+                            g_menu_row = 0;
                             present_to_window(hwnd, NULL);
-                            return 0;
                         }
+                    } else {
+                        g_menu_tab = ht;
+                        g_menu_row = 0;
+                        present_to_window(hwnd, NULL);
                     }
+                    return 0;
                 }
-                /* Close button click */
-                int fy1 = OPT_PY2 - 58;
-                if (gx >= OPT_PX2 - 98 && gx <= OPT_PX2 - 20 && gy >= fy1 + 8 && gy <= OPT_PY2 - 20) {
+                /* Bottom-left Return button click */
+                if (is_in_return_btn(gx, gy)) {
                     g_eat_lbuttonup = TRUE;
-                    close_options_menu(hwnd);
+                    close_options_menu(hwnd, TRUE);
                     return 0;
                 }
                 /* Row click */
+                int list_y1 = 64, row_h = 44;
+                get_list_geom(g_menu_tab, &list_y1, &row_h);
                 int n = tab_row_count(g_menu_tab);
-                if (gx >= OPT_PX1 + 14 && gx <= OPT_PX2 - 14 && gy >= OPT_LIST_Y1 && gy < OPT_LIST_Y1 + n * OPT_ROW_H) {
-                    g_menu_row = (gy - OPT_LIST_Y1) / OPT_ROW_H;
+                if (gx >= CFG_ROW_X1 && gx <= CFG_ROW_X2 && gy >= list_y1 && gy < list_y1 + n * row_h) {
+                    g_menu_row = (gy - list_y1) / row_h;
                     /* Slider direct click / drag */
                     if ((g_menu_tab == 0 && g_menu_row == 6) || (g_menu_tab == 1 && g_menu_row <= 2)) {
-                        int gx1 = OPT_PX1 + 356, gx2 = OPT_PX2 - 96;
-                        if (gx >= gx1 - 6 && gx <= gx2 + 6) {
+                        if (gx >= CFG_SLIDER_X1 - 8 && gx <= CFG_SLIDER_X2 + 8) {
                             g_dragging_slider = TRUE;
                             SetCapture(hwnd);
                             apply_slider_at_x(hwnd, gx);
                             return 0;
                         }
+                    }
+                    /* Choice row left arrow (<) decrements; value or right arrow increments */
+                    BOOL is_rebind = (g_menu_tab == 2) || (g_menu_tab == 3 && g_menu_row >= 1 && g_menu_row <= PACT_COUNT);
+                    BOOL is_action = (g_menu_tab == 2 && g_menu_row == ACT_COUNT) ||
+                                     (g_menu_tab == 3 && g_menu_row == PACT_COUNT + 1) ||
+                                     (g_menu_tab == 4 && g_menu_row == 3);
+                    if (!is_rebind && !is_action && gx >= CFG_CHOICE_X1 - 4 && gx <= CFG_CHOICE_X1 + 36) {
+                        adjust_option(hwnd, -1);
+                        return 0;
                     }
                     activate_option(hwnd);
                 }
@@ -2984,16 +3271,16 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (msg == WM_LBUTTONDOWN) g_eat_lbuttonup = FALSE;
         if (msg == WM_RBUTTONDOWN) g_eat_rbuttonup = FALSE;
 
-        /* Clickable Options pill on *config screen */
+        /* Unified native Configure header tab strip on MGQ's *config screen (Game tab) */
         if (g_on_config_screen) {
-            BOOL over = (gx >= CFG_OPT_X1 && gx <= CFG_OPT_X2 && gy >= CFG_OPT_Y1 && gy <= CFG_OPT_Y2);
-            if (msg == WM_MOUSEMOVE && over != g_hover_cfg_btn) {
-                g_hover_cfg_btn = over;
+            int ht = hit_test_tab(TRUE, gx, gy);
+            if (msg == WM_MOUSEMOVE && ht != g_hover_tab) {
+                g_hover_tab = ht;
                 present_to_window(hwnd, NULL);
             }
-            if (msg == WM_LBUTTONDOWN && over) {
+            if ((msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) && ht >= 0) {
                 g_eat_lbuttonup = TRUE;
-                open_options_menu(hwnd);
+                if (ht > 0) open_options_menu_tab(hwnd, ht - 1, TRUE);
                 return 0;
             }
         }
@@ -3065,7 +3352,21 @@ static LRESULT CALLBACK mgq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
-        /* Open Options hotkey (one-shot, ignore OS key-repeat) */
+        /* Unified Configure tab switching directly from MGQ's native *config screen (Game tab) */
+        if (g_on_config_screen) {
+            if (vk == 'Q' || vk == VK_PRIOR) {
+                g_eat_next_char = TRUE;
+                if (first_press) open_options_menu_tab(hwnd, OPT_TAB_COUNT - 1, TRUE);
+                return 0;
+            }
+            if (vk == 'W' || vk == VK_NEXT || vk == VK_TAB) {
+                g_eat_next_char = TRUE;
+                if (first_press) open_options_menu_tab(hwnd, 0, TRUE);
+                return 0;
+            }
+        }
+
+        /* Open Configure hotkey (one-shot, ignore OS key-repeat) */
         if (vk == g_opt.keys[ACT_OPTIONS]) {
             g_eat_next_char = TRUE;
             if (first_press) open_options_menu(hwnd);
@@ -4002,8 +4303,13 @@ static DWORD WINAPI pad_thread_proc(LPVOID param) {
                 tap_key(g_opt.keys[ACT_CANCEL]);
             }
             if (act_backlog) send_mouse_wheel(WHEEL_DELTA);
-            if (poll_repeat(&rs_pgup, hide_pgup_held, now, 260, 90) || act_hide_pgup) tap_key(g_opt.keys[ACT_BACKLOG_UP]);
-            if (poll_repeat(&rs_pgdn, auto_pgdn_held, now, 260, 90) || act_auto_pgdn) tap_key(g_opt.keys[ACT_SCROLL_DN]);
+            if (InterlockedCompareExchange(&g_on_config_atomic, 0, 0) != 0) {
+                if (act_hide_pgup) PostMessageA(g_main_hwnd, WM_MGQ_CONFIG_TAB, (WPARAM)-1, 0);
+                if (act_auto_pgdn) PostMessageA(g_main_hwnd, WM_MGQ_CONFIG_TAB, (WPARAM)1, 0);
+            } else {
+                if (poll_repeat(&rs_pgup, hide_pgup_held, now, 260, 90) || act_hide_pgup) tap_key(g_opt.keys[ACT_BACKLOG_UP]);
+                if (poll_repeat(&rs_pgdn, auto_pgdn_held, now, 260, 90) || act_auto_pgdn) tap_key(g_opt.keys[ACT_SCROLL_DN]);
+            }
         } else {
             if (dir_up) send_mouse_wheel(WHEEL_DELTA);
             if (dir_dn) send_mouse_wheel(-WHEEL_DELTA);
@@ -4076,6 +4382,8 @@ __declspec(dllexport) void WINAPI mgq_pad_init(HWND main_hwnd) {
     g_main_hwnd = main_hwnd;
     g_stop = 0;
 
+    /* NScripter does not create its configured save directory on startup. */
+    CreateDirectoryW(L"save", NULL);
     options_load();
 
     /* Install IAT hooks for zero-flicker GDI scaling, mouse remapping, key rebinding & waveOut audio */
